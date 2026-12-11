@@ -1,0 +1,95 @@
+#!/bin/bash
+# Build one self-extracting file holding the installer and everything it copies: run it on the
+# target system. It carries the shell's defaults (defaults/: mango, kitty, fastfetch and settings),
+# never this machine's own config, and only the wallpapers Mangrove may share (SOURCES.md says
+# "fine for the ISO", "can ship" or "the ISO must carry this credit"); every other theme's are
+# fetched on the new system, by the installer's curated-wallpapers step or when the theme is
+# picked (scripts/theme-wallpapers).
+#
+# usage: make-installer [OUTPUT]     default: ~/archiso/dist/mangrove-install.run
+set -euo pipefail
+
+# the installer's own scripts are next to this one; the shell and config are this machine's, live
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+root=$config/quickshell/mangrove
+scripts=(live-install tui.sh distro.sh hardware-packages uninstall-mangrove limine-snapshots set-up-browser quiet-boot)
+output=${1:-$HOME/archiso/dist/mangrove-install.run}
+icons=(BreezeX-RosePine-Linux Everforest-Dark Gruvbox-Plus-Dark Nord-Papirus Papirus Papirus-Dark rose-pine-moon-icons)
+
+mkdir -p "$(dirname "$output")"
+stage=$(mktemp -d "$(dirname "$output")/.stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+home=$stage/home
+
+# the shell, without builds, what's only this machine's, or what apply-theme makes
+mkdir -p "$home/.config/quickshell" "$home/.config/mango" "$home/.config/kitty" "$home/.config/fastfetch" "$home/.config/Kvantum" "$home/.local/share/icons"
+cp -a --reflink=auto "$root" "$home/.config/quickshell/mangrove"
+shell=$home/.config/quickshell/mangrove
+rm -rf "$shell/mango/src" "$shell/mango/out" "$shell/data/themes/from-wallpaper" "$shell/data/usage.json"
+rm -f "$shell/mango/build.log" "$shell/mango/built" "$shell/mango/failed" "$shell/mango/lock" "$shell/mango/installed"
+rm -f "$shell/data/canopy/installed.json" "$shell/data/settings.json"
+# this machine's own themes (made for its own wallpapers) stay here
+rm -rf "$shell/data/themes/tokyo-night-moon"
+# only the pictures that may be shared; the rest is fetched where it's installed, and moving
+# wallpapers are big, so Canopy fetches those
+python3 - "$shell/data/wallpapers" <<'PICK'
+import re, shutil, sys
+from pathlib import Path
+folder = Path(sys.argv[1])
+ok = set()
+for line in (folder / "SOURCES.md").read_text().splitlines():
+    m = re.match(r"\|\s*([^|]+?)\s*\|\s*(.+)\|\s*$", line)
+    if m and re.search(r"fine for the ISO|can ship|ISO must carry", m[2]):
+        ok.add(m[1])
+for path in folder.iterdir():
+    if path.name == "SOURCES.md":
+        continue
+    if path.name not in ok or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+PICK
+find "$shell" -name __pycache__ -type d -prune -exec rm -rf {} +
+# the repo itself stays on this machine
+rm -rf "$shell/.git"
+
+# a new user starts from the defaults, never from this machine's own choices
+defaults=$root/defaults
+cp -a "$defaults/settings.json" "$shell/data/settings.json"
+cp -a "$defaults/mango/config.conf" "$home/.config/mango/"
+mkdir -p "$home/.config/mango/cfg"
+cp -a "$defaults/mango/cfg/"*.conf "$home/.config/mango/cfg/"
+cp -a "$defaults/kitty/kitty.conf" "$home/.config/kitty/"
+# the logo itself is made from Arch's own file on the new system, by apply-theme
+cp -a "$defaults/fastfetch/config.jsonc" "$home/.config/fastfetch/"
+find "$config/Kvantum" -mindepth 1 -maxdepth 1 -type d -exec cp -a {} "$home/.config/Kvantum/" \;
+for theme in "${icons[@]}"; do
+    cp -a --reflink=auto "$HOME/.local/share/icons/$theme" "$home/.local/share/icons/"
+done
+cp -a "$here/install-mangrove" "$stage/install"
+for script in "${scripts[@]}"; do
+    cp -a "$here/$script" "$stage/"
+done
+
+cat > "$output" <<'EOF'
+#!/bin/bash
+# Mangrove's installer: unpacks itself, then runs. See `install --help` inside for the options.
+set -e
+command -v zstd >/dev/null || { echo "zstd is needed: sudo pacman -S zstd" >&2; exit 1; }
+# The live ISO has little room to spare, so only the installer itself comes out for now. The rest
+# unpacks onto the new disk.
+if [ -d /run/archiso ]; then
+    live=$(mktemp -d /tmp/mangrove-live.XXXXXX)
+    sed '1,/^__ARCHIVE__$/d' "$0" | tar --zstd -xf - -C "$live" install live-install tui.sh hardware-packages limine-snapshots
+    MANGROVE_RUN=$(readlink -f "$0") exec "$live/live-install" "$@"
+fi
+unpacked=$(mktemp -d /var/tmp/mangrove-install.XXXXXX)
+trap 'rm -rf "$unpacked"' EXIT
+echo "Unpacking Mangrove..."
+sed '1,/^__ARCHIVE__$/d' "$0" | tar --zstd -xf - -C "$unpacked"
+"$unpacked/install" "$@"
+exit $?
+__ARCHIVE__
+EOF
+tar --zstd -cf - -C "$stage" install "${scripts[@]}" home >> "$output"
+chmod +x "$output"
+du -h "$output"

@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Make Helium the default browser, drawn with the GTK theme so it follows Mangrove's themes.
+
+Run as your normal user, before Helium's first start or after. Only the keys it sets change, so an
+existing profile keeps everything else. Quit Helium first: it rewrites its settings when it exits.
+"""
+import json
+import os
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+PREFERENCES = CONFIG / "net.imput.helium" / "Default" / "Preferences"
+FLAGS = CONFIG / "helium-browser-flags.conf"
+MIMEAPPS = CONFIG / "mimeapps.list"
+DESKTOP = "helium.desktop"
+TYPES = ["text/html", "x-scheme-handler/http", "x-scheme-handler/https"]
+
+
+def theme():
+    PREFERENCES.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        settings = json.loads(PREFERENCES.read_text())
+    except (OSError, ValueError):
+        settings = {}
+    # the values Helium itself writes for "Use GTK" under Appearance, and the dark colour scheme
+    settings.setdefault("extensions", {}).setdefault("theme", {}).update(id="", system_theme=1)
+    settings.setdefault("browser", {}).setdefault("theme", {}).update(color_scheme2=2)
+    PREFERENCES.write_text(json.dumps(settings))
+
+
+def flags():
+    # native Wayland, not XWayland
+    wanted = "--ozone-platform-hint=auto"
+    text = FLAGS.read_text() if FLAGS.exists() else ""
+    if wanted not in text:
+        FLAGS.write_text(text + wanted + "\n")
+
+
+def default_browser():
+    lines = MIMEAPPS.read_text().splitlines() if MIMEAPPS.exists() else []
+    if "[Default Applications]" not in lines:
+        lines[:0] = ["[Default Applications]"]
+    lines = [line for line in lines if line.split("=")[0] not in TYPES]
+    at = lines.index("[Default Applications]") + 1
+    lines[at:at] = [f"{name}={DESKTOP}" for name in TYPES]
+    MIMEAPPS.write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    theme()
+    flags()
+    default_browser()

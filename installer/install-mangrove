@@ -1,0 +1,520 @@
+#!/bin/bash
+# Install Mangrove on an installed Arch-based, Fedora or openSUSE Tumbleweed system, with or
+# without a desktop. What differs between them is in distro.sh.
+# Run it as your normal user, with sudo set up, from the file make-installer builds.
+#
+# On the Arch live ISO, the same file starts live-install instead, which installs Arch as well.
+#
+# usage: mangrove-install.run [--yes] [--keyboard LAYOUT] [--greeter [mangrove|sddm]|--no-greeter]
+#                             [--live-wallpapers|--no-live-wallpapers]
+#                             [--curated-wallpapers|--no-curated-wallpapers] [--nvidia DRIVER]
+#        mangrove-install.run --uninstall [--yes]
+#   --yes              take the default answers and don't ask
+#   --keyboard LAYOUT  keyboard layout, such as se or us
+#   --greeter [KIND]   a login screen, replacing any login manager in use: mangrove (the default)
+#                      or sddm (SDDM with where_is_my_sddm_theme, in Mangrove's colours)
+#   --no-greeter       leave the login manager as it is
+#   --live-wallpapers  what video, animated and web-page wallpapers need (the default):
+#                      Qt Multimedia with FFmpeg, and WebKitGTK with gtk-layer-shell
+#   --no-live-wallpapers  leave those out; such wallpapers then show as a still picture
+#   --curated-wallpapers  fetch every theme's wallpapers from where they were found (the default):
+#                      Mangrove ships only Neutral's, Black and White's and Rose Pine's
+#   --no-curated-wallpapers  don't: the other themes fetch theirs when they're first picked
+#   --nvidia DRIVER    open, legacy or none; the default is what fits the GPU
+#   --uninstall        take Mangrove back out, so it can be installed again
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+state=${XDG_STATE_HOME:-$HOME/.local/state}/mangrove
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+shell=$config/quickshell/mangrove
+
+# shellcheck source=distro.sh
+. "$here/distro.sh"
+distro_detect
+needed=()
+wanted=()
+live_packages=()
+distro_packages
+# Arch only: drivers and firmware come from hardware-packages; these only exist in the AUR
+aur_wanted=(helium-browser-bin)
+
+yes=no
+keyboard=
+greeter=
+live=
+curated=
+nvidia=
+
+say() { printf '\n\033[35;1m› %s\033[0m\n' "$*"; }
+warn() { printf '\033[33m%s\033[0m\n' "$*"; }
+die() { printf '\033[31mmangrove: %s\033[0m\n' "$*" >&2; exit 1; }
+
+if [[ ${1:-} = --uninstall ]]; then
+    shift
+    exec "$here/uninstall-mangrove" "$@"
+fi
+
+while (($#)); do
+    case $1 in
+        --yes) yes=yes ;;
+        --keyboard) keyboard=${2:?--keyboard needs a layout}; shift ;;
+        --greeter)
+            greeter=mangrove
+            if [[ ${2:-} = mangrove || ${2:-} = sddm ]]; then greeter=$2; shift; fi
+            ;;
+        --no-greeter) greeter=none ;;
+        --live-wallpapers) live=yes ;;
+        --no-live-wallpapers) live=no ;;
+        --curated-wallpapers) curated=yes ;;
+        --no-curated-wallpapers) curated=no ;;
+        --nvidia) nvidia=${2:?--nvidia needs open, legacy or none}; shift ;;
+        --print-packages) printf '%s\n' "${needed[@]}" "${wanted[@]}"; exit 0 ;;
+        -h | --help) sed -n '2,23p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) die "unknown option $1 (try --help)" ;;
+    esac
+    shift
+done
+
+default_keyboard() {
+    local layout keymap
+    layout=$(localectl status 2>/dev/null | awk '/X11 Layout/ {print $3}') || true
+    if [[ -n $layout ]]; then
+        printf '%s\n' "${layout%%,*}"
+        return
+    fi
+    # the console's keymaps mostly start with the layout's name, apart from these
+    keymap=$(sed -n 's/^KEYMAP=//p' /etc/vconsole.conf 2>/dev/null | tr -d '"') || true
+    keymap=${keymap%%-*}
+    case $keymap in
+        '') echo us ;;
+        sv) echo se ;;
+        uk) echo gb ;;
+        *) echo "$keymap" ;;
+    esac
+}
+
+# what's wrong with a keyboard layout's name, if anything: it goes into mango's config as it is
+check_layout() {
+    [[ $1 =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] || echo "A layout's short name, such as se or us; several with commas, like us,se."
+}
+
+check_system() {
+    [[ $EUID -ne 0 ]] || die "run this as your normal user, not root: it installs into your home folder"
+    # arch-chroot shows the live system's /run, so live-install says it's the one running this
+    [[ ! -d /run/archiso || -n ${MANGROVE_FROM_LIVE:-} ]] || die "this is the live ISO: run mangrove-install.run itself, which starts the full install"
+    local why
+    why=$(distro_unsupported)
+    [[ -z $why ]] || die "$why"
+    command -v sudo >/dev/null || die "sudo is needed: install it as root and add yourself to the wheel group"
+    [[ $(uname -m) = x86_64 ]] || die "only x86_64 is supported"
+    [[ -d $here/home ]] || die "nothing to install next to this script: run the file make-installer builds"
+    # shellcheck source=/dev/null
+    system=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$ID}")
+}
+
+plan() {
+    manager=
+    if [[ -L /etc/systemd/system/display-manager.service ]]; then
+        manager=$(basename "$(readlink -f /etc/systemd/system/display-manager.service)" .service)
+    fi
+    virtual=no
+    systemd-detect-virt -q --vm 2>/dev/null && virtual=yes
+
+    if [[ $family != arch ]]; then
+        nvidia=none   # the distro's own way: RPM Fusion on Fedora, the NVIDIA repo on openSUSE
+    fi
+    [[ -n $nvidia ]] || nvidia=$("$here/hardware-packages" nvidia-default)
+    [[ -n $keyboard ]] || keyboard=$(default_keyboard)
+    [[ -n $live ]] || live=yes
+    [[ -n $curated ]] || curated=yes
+    # a login manager that's already there stays, unless it's one Mangrove set up: greetd only counts
+    # when it runs Mangrove's greeter (tuigreet and the like stay)
+    if [[ -z $greeter ]]; then
+        if [[ $manager = greetd ]] && grep -qs mangrove /etc/greetd/config.toml; then
+            greeter=mangrove
+        elif [[ $manager = sddm && -e /etc/sddm.conf.d/mangrove.conf ]]; then
+            greeter=sddm
+        elif [[ -n $manager ]]; then
+            greeter=none
+        else
+            greeter=mangrove
+        fi
+    fi
+    if [[ $yes = yes ]]; then
+        # the wordmark, kompaktblk like everywhere else
+        printf '\033[35;1m%s\033[0m\n' '█▀▄▀█ ▄▀▀▀▄ █▄  █ ▄▀▀▀▀ █▀▀▀▄ ▄▀▀▀▄ █   █ █▀▀▀▀' \
+            '█   █ █▀▀▀█ █ ▀▄█ █ ▀▀█ █▀▀▀▄ █   █  █ █  █▀▀' '▀   ▀ ▀   ▀ ▀   ▀  ▀▀▀  ▀   ▀  ▀▀▀    ▀   ▀▀▀▀▀'
+        say "Mangrove installer: $system"
+        [[ $family = arch ]] || warn "This beta is tested on Arch-based systems only: on $distro_id it should work, but expect rough edges, and please report them."
+    else
+        ask_on_screen
+    fi
+    [[ -z $(check_layout "$keyboard") ]] || die "keyboard layout \"$keyboard\": $(check_layout "$keyboard")"
+}
+
+ask_on_screen() {
+    local at=0 line name value
+    TUI_TITLE="MANGROVE INSTALLER"
+    # shellcheck source=tui.sh
+    . "$here/tui.sh"
+    trap tui_close EXIT
+    tui_open
+    while :; do
+        TUI_STEP=
+        case $at in
+            0)
+                TUI_BODY=()
+                while IFS=$'\t' read -r name value; do
+                    printf -v line '%-12s %s' "$name" "$value"
+                    TUI_BODY+=("$line")
+                done < <("$here/hardware-packages" summary)
+                if [[ $family = arch ]]; then
+                    TUI_BODY+=("" "This upgrades the system, installs Mangrove, Helium and the drivers for")
+                    TUI_BODY+=("the above, and hides boot messages. Your mango, kitty and fastfetch config")
+                else
+                    TUI_BODY+=("" "Untested: this beta is only tested on Arch-based systems. Please report what breaks.")
+                    TUI_BODY+=("This installs Mangrove and Firefox; drivers stay as $distro_id set them up.")
+                    TUI_BODY+=("mango and Quickshell come from $( [[ $family = fedora ]] && echo "Terra and Fedora" || echo "the openSUSE Build Service"). Your mango, kitty and fastfetch config")
+                fi
+                TUI_BODY+=("is replaced, with the old files kept in $state/backups.")
+                tui_note "$system" "" "enter start   esc quit" || { tui_close; die "stopped, nothing was changed"; }
+                at=1
+                ;;
+            1)
+                TUI_STEP="1 of 5"
+                tui_input "Keyboard layout" "A short name, such as us, gb, de or se." "$keyboard" 0 check_layout && { keyboard=$REPLY_VALUE; at=2; } || at=0
+                ;;
+            2)
+                TUI_STEP="2 of 5"
+                local subtitle="Shown when the computer starts."
+                [[ -z $manager || $manager = greetd ]] || subtitle="Either replaces $manager."
+                if tui_pick "Login screen" "$subtitle" "$greeter" 0 \
+                    $'mangrove\tMangrove\tMangrove\'s own, in the theme\'s colours' \
+                    $'sddm\tSDDM\ta common login manager, themed to match' \
+                    $'none\tLeave it\tkeep the login manager as it is'; then
+                    greeter=$REPLY_VALUE
+                    at=3
+                else
+                    at=1
+                fi
+                ;;
+            3)
+                TUI_STEP="3 of 5"
+                if tui_pick "Moving wallpapers" "Videos, GIFs and web pages as the wallpaper." "$live" 0 \
+                    $'yes\tYes\tvideo and web support, about 200 MB more' \
+                    $'no\tNo\tsuch wallpapers show as a still picture'; then
+                    live=$REPLY_VALUE
+                    at=4
+                else
+                    at=2
+                fi
+                ;;
+            4)
+                TUI_STEP="4 of 5"
+                if tui_pick "Curated wallpapers" "Mangrove ships Neutral's, Black and White's and Rose Pine's." "$curated" 0 \
+                    $'yes\tYes\tfetch every other theme\'s too, about 150 MB, for your own use' \
+                    $'no\tNo\tthe others fetch theirs when you first pick them'; then
+                    curated=$REPLY_VALUE
+                    at=5
+                else
+                    at=3
+                fi
+                ;;
+            5)
+                if [[ $family != arch ]] || ! "$here/hardware-packages" has-nvidia || pacman -Qq 2>/dev/null | grep -qE '^(nvidia|linux.*-nvidia)'; then
+                    at=6
+                    continue
+                fi
+                TUI_STEP="5 of 5"
+                if tui_pick "NVIDIA driver" "An NVIDIA GPU is here. This is picked to fit it." "$nvidia" 0 \
+                    $'open\tNVIDIA open\tRTX, GTX 16 and newer' \
+                    $'legacy\tNVIDIA 580xx\tGTX 9 and 10, built from the AUR' \
+                    $'none\tnouveau\tthe free driver, slower but no setup'; then
+                    nvidia=$REPLY_VALUE
+                    at=6
+                else
+                    at=4
+                fi
+                ;;
+            6)
+                tui_close
+                trap - EXIT
+                return 0
+                ;;
+        esac
+    done
+}
+
+keep_sudo_alive() {
+    sudo -v
+    while kill -0 "$$" 2>/dev/null; do
+        sudo -n true
+        sleep 50
+    done &
+    keeper=$!
+    trap 'kill "$keeper" 2>/dev/null || true' EXIT
+}
+
+install_packages() {
+    say "Installing packages"
+    local core=() extra=()
+    if [[ $family = arch ]]; then
+        mapfile -t core < <("$here/hardware-packages" core --nvidia "$nvidia")
+        mapfile -t extra < <("$here/hardware-packages" extra --nvidia "$nvidia")
+    fi
+    # moving wallpapers: one at a time like the rest of wanted, so a missing one is a warning
+    [[ $live = no ]] || extra+=("${live_packages[@]}")
+    # what's new here is noted, so the uninstaller takes out only that
+    for package in "${needed[@]}" "${core[@]}" "${wanted[@]}" "${extra[@]}"; do
+        pkg_has "$package" || echo "$package" >>"$state/added-packages"
+    done
+    pkg_install "${needed[@]}" "${core[@]}" || die "the packages Mangrove needs didn't install; see above"
+    pkg_try "${wanted[@]}" "${extra[@]}"
+    # what Mangrove's patches build against: the distro knows mango's own build needs
+    if [[ $family = fedora ]]; then
+        sudo dnf builddep -y mangowm >/dev/null 2>&1 || warn "mango's build tools didn't all install: the patches may not build"
+    elif [[ $family = suse ]]; then
+        sudo zypper --non-interactive source-install --build-deps-only mangowm >/dev/null 2>&1 || warn "mango's build tools didn't all install: the patches may not build"
+    fi
+}
+
+aur_helper() {
+    command -v yay >/dev/null && { echo yay; return; }
+    command -v paru >/dev/null && { echo paru; return; }
+    local build
+    build=$(mktemp -d)
+    echo yay-bin >>"$state/added-packages"
+    (cd "$build" && git clone --quiet --depth 1 https://aur.archlinux.org/yay-bin.git && cd yay-bin && makepkg -si --noconfirm --needed) >&2 || true
+    rm -rf "$build"
+    command -v yay >/dev/null && echo yay
+}
+
+aur_install() { # helper package...
+    local helper=$1
+    shift
+    if [[ $helper = yay ]]; then
+        yay -S --noconfirm --needed --answerclean None --answerdiff None --removemake "$@" && return 0
+        # keyservers are often down. The download's checksum in the PKGBUILD is still checked.
+        warn "That failed. Trying again without checking the release's signature."
+        yay -S --noconfirm --needed --answerclean None --answerdiff None --removemake --mflags --skippgpcheck "$@"
+    else
+        paru -S --noconfirm --needed --skipreview "$@" || paru -S --noconfirm --needed --skipreview --mflags --skippgpcheck "$@"
+    fi
+}
+
+install_from_aur() {
+    [[ $family = arch ]] || return 0
+    say "Installing Helium"
+    local helper package more
+    mapfile -t more < <("$here/hardware-packages" aur --nvidia "$nvidia")
+    helper=$(aur_helper) || true
+    if [[ -n $helper ]]; then
+        for package in "${aur_wanted[@]}" "${more[@]}"; do
+            pacman -Q "$package" >/dev/null 2>&1 || echo "$package" >>"$state/added-packages"
+            aur_install "$helper" "$package" || warn "couldn't install $package from the AUR"
+        done
+    else
+        warn "Couldn't set up an AUR helper."
+    fi
+}
+
+set_up_browser() {
+    if command -v helium-browser >/dev/null; then
+        "$here/set-up-browser"
+        return
+    fi
+    local firefox=firefox
+    [[ $family = suse ]] && firefox=MozillaFirefox
+    if [[ $family = arch ]]; then
+        warn "Helium didn't install, so Firefox is the browser for now. Later: yay -S helium-browser-bin"
+    fi
+    pkg_has "$firefox" || echo "$firefox" >>"$state/added-packages"
+    pkg_has "$firefox" || pkg_install "$firefox" || return 0
+    python3 - "$shell/data/settings.json" <<'EOF'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+settings["apps"] = {**settings.get("apps", {}), "browser": "firefox"}
+json.dump(settings, open(sys.argv[1], "w"), indent=2)
+EOF
+}
+
+back_up() {
+    local backups=$state/backups/$(date +%Y%m%d-%H%M%S) item
+    for item in mango kitty fastfetch quickshell/mangrove; do
+        if [[ -e $config/$item ]]; then
+            mkdir -p "$backups/$(dirname "$item")"
+            mv "$config/$item" "$backups/$item"
+        fi
+    done
+    [[ ! -d $backups ]] || echo "Old config kept in $backups"
+}
+
+copy_files() {
+    say "Copying Mangrove"
+    local had_shell=no
+    # another run of this keeps what you've changed in the shell since
+    [[ -e $shell/data/settings.json ]] && had_shell=yes
+    if [[ $had_shell = yes ]]; then
+        cp -a "$shell/data/settings.json" "$here/home/.config/quickshell/mangrove/data/settings.json"
+    fi
+    back_up
+    # themes that weren't here yet are noted, so the uninstaller leaves any you had alone
+    local added
+    for added in "$here"/home/.local/share/icons/* "$here"/home/.config/Kvantum/*; do
+        [[ -e $added ]] || continue
+        added=${added#"$here/home/"}
+        [[ -e $HOME/$added ]] || echo "$added" >>"$state/added-paths"
+    done
+    mkdir -p "$config" "$HOME/.local/share"
+    cp -a "$here/home/.config/." "$config/"
+    cp -a "$here/home/.local/share/." "$HOME/.local/share/"
+
+    # the layout is a setting: apply-theme writes it for mango, greeter-install for the login screen
+    python3 - "$shell/data/settings.json" "$keyboard" <<'EOF'
+import json, sys
+path, layout = sys.argv[1], sys.argv[2]
+try:
+    settings = json.load(open(path))
+except (OSError, ValueError):
+    settings = {}
+settings.setdefault("mango", {})["keyboardLayout"] = layout
+json.dump(settings, open(path, "w"), indent=2)
+EOF
+}
+
+set_up_network() {
+    # the wifi menu talks to NetworkManager, and it can't share a device with these
+    local other
+    for other in systemd-networkd iwd dhcpcd wicked; do
+        if systemctl is-enabled -q "$other" 2>/dev/null; then
+            warn "$other hands over to NetworkManager from the next boot. Wired connects by itself; pick your wifi in the menu (Super+W)."
+            sudo systemctl disable "$other" || true
+        fi
+    done
+    sudo systemctl enable NetworkManager
+}
+
+set_up_nvidia() {
+    if [[ $family != arch ]]; then
+        if "$here/hardware-packages" has-nvidia && ! lsmod 2>/dev/null | grep -q '^nvidia '; then
+            warn "There's an NVIDIA GPU: install its driver the $distro_id way (RPM Fusion's akmod-nvidia on Fedora, the NVIDIA repository on openSUSE)."
+        fi
+        return 0
+    fi
+    pacman -Qq 2>/dev/null | grep -qE '^nvidia(-[0-9a-z]+)*-utils$' || return 0
+    # a compositor needs the driver's modesetting, and video memory has to survive a suspend
+    printf 'options nvidia_drm modeset=1 fbdev=1\noptions nvidia NVreg_PreserveVideoMemoryAllocations=1\n' |
+        sudo tee /etc/modprobe.d/mangrove-nvidia.conf >/dev/null
+    sudo systemctl enable nvidia-suspend nvidia-hibernate nvidia-resume 2>/dev/null || true
+    grep -q '^LIBVA_DRIVER_NAME=' /etc/environment 2>/dev/null || echo LIBVA_DRIVER_NAME=nvidia | sudo tee -a /etc/environment >/dev/null
+}
+
+set_up_services() {
+    say "Enabling services"
+    set_up_network
+    sudo systemctl enable bluetooth
+    systemctl cat power-profiles-daemon >/dev/null 2>&1 && sudo systemctl enable power-profiles-daemon
+    set_up_nvidia
+    if [[ $virtual = yes ]] && ! grep -q '^WLR_RENDERER_ALLOW_SOFTWARE=' /etc/environment 2>/dev/null; then
+        # a VM may have no real GPU or cursor plane, and mango stops without these
+        printf 'WLR_RENDERER_ALLOW_SOFTWARE=1\nWLR_NO_HARDWARE_CURSORS=1\n' | sudo tee -a /etc/environment >/dev/null
+    fi
+}
+
+set_up_mango() {
+    say "Building mango with Mangrove's patches"
+    chmod +x "$shell"/scripts/*
+    "$shell/scripts/mango_keys.py"
+    "$shell/scripts/mango-patch" install
+    if ! "$shell/scripts/mango-patch" build; then
+        warn "The patches didn't build, so mango runs without them: no grab and snap animations, no vertical tags."
+        warn "See $shell/mango/build.log. Everything else still works."
+    fi
+}
+
+set_up_theme() {
+    say "Applying the theme"
+    # there's no session yet, so the wallpaper waits for first login. gsettings needs a bus, though:
+    # GTK on Wayland reads it over settings.ini, and without it apps stay light Adwaita
+    if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]] && command -v dbus-run-session >/dev/null; then
+        # dconf keeps its socket in the runtime folder, which a chroot doesn't have
+        XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$(mktemp -d)} dbus-run-session -- "$shell/scripts/apply-theme" || warn "apply-theme had a problem: it runs again at login"
+    else
+        "$shell/scripts/apply-theme" || warn "apply-theme had a problem: it runs again at login"
+    fi
+}
+
+fetch_wallpapers() {
+    [[ $curated = yes ]] || return 0
+    say "Fetching the curated wallpapers"
+    # from GitHub and Wallhaven, where each was found; a failed one is fetched again when its
+    # theme is picked, so nothing here stops the install
+    "$shell/scripts/theme-wallpapers" get --all | python3 -c '
+import json, sys
+got = failed = 0
+for line in sys.stdin:
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    if "got" in d:
+        got += 1
+        print("  " + d["got"], flush=True)
+    elif "failed" in d:
+        failed += 1
+print(f"{got} fetched" + (f", {failed} failed: their themes fetch them when picked" if failed else ""))
+' || warn "the curated wallpapers didn't all come: each theme fetches its own when you pick it"
+}
+
+set_up_boot() {
+    # quiet-boot knows Arch's bootloader and initramfs setups; elsewhere the distro's own stay
+    [[ $family = arch ]] || return 0
+    say "Hiding boot messages"
+    "$here/quiet-boot" on || warn "Boot messages stay: the bootloader's config couldn't be changed."
+}
+
+set_up_greeter() {
+    say "Setting up the login screen"
+    if [[ $greeter = sddm ]]; then
+        "$shell/scripts/greeter-install" sddm-enable
+    else
+        "$shell/scripts/greeter-install" sync
+        "$shell/scripts/greeter-install" enable
+    fi
+}
+
+finish() {
+    say "Mangrove is installed"
+    if [[ $greeter != none ]]; then
+        echo "Reboot to reach the login screen."
+    else
+        echo "Pick Mango in your login manager, or run mango from a text console."
+    fi
+    [[ $virtual = yes ]] && echo "In a VM, turn on 3D acceleration if you can: without it everything is drawn by the CPU."
+    echo "Super+Alt+Space lists what's there. The log is in $state/install.log."
+    return 0
+}
+
+main() {
+    check_system
+    plan
+    mkdir -p "$state"
+    exec > >(tee -a "$state/install.log") 2>&1
+    keep_sudo_alive
+    distro_repos
+    install_packages
+    distro_fonts
+    install_from_aur
+    copy_files
+    set_up_browser
+    set_up_services
+    set_up_mango
+    set_up_theme
+    fetch_wallpapers
+    set_up_boot
+    [[ $greeter = none ]] || set_up_greeter
+    finish
+}
+
+main

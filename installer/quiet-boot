@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Hide the text a system prints while booting, so the login screen comes up from a clean screen.
+Asks for sudo. Works with GRUB, Limine and systemd-boot, and only adds kernel options: what it added
+is noted in /etc/mangrove-quiet-boot, so `off` takes out those and nothing else. On a system whose
+boot image checks the disk itself, it also adds a mkinitcpio hook that keeps a clean result off the screen.
+
+usage: quiet-boot on     hide boot messages from the next boot
+       quiet-boot off    undo that
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = os.environ.get("MANGROVE_BOOT_ROOT", "")  # a folder to work in instead of /, for testing
+NOTE = f"{ROOT}/etc/mangrove-quiet-boot"
+# the cursor option also hides the cursor on text consoles: otherwise it blinks before the login screen
+OPTIONS = ["quiet", "loglevel=3", "rd.udev.log_level=3", "systemd.show_status=false", "rd.systemd.show_status=false",
+           "vt.global_cursor_default=0"]
+# mkinitcpio's busybox init runs fsck and prints "/dev/vda2: clean, ..." whatever the kernel options
+# say. The systemd hook sends it to the journal, so only the udev hook needs this.
+FSCK_HOOK = "mangrove-quiet-fsck"
+FSCK_FILES = {
+    f"{ROOT}/etc/initcpio/install/{FSCK_HOOK}": """#!/bin/bash
+build() {
+    add_runscript
+}
+
+help() {
+    echo "Mangrove: keeps fsck's output off the screen unless it finds something it can't fix."
+}
+""",
+    # A long check shows nothing while it runs, which beats text on every boot: they are rare.
+    f"{ROOT}/etc/initcpio/hooks/{FSCK_HOOK}": """#!/usr/bin/ash
+run_hook() {
+    fsck() {
+        local output status
+        output=$(command fsck "$@" 2>&1)
+        status=$?
+        [ "$status" -le 1 ] || printf '%s\\n' "$output"
+        return "$status"
+    }
+}
+""",
+    f"{ROOT}/etc/mkinitcpio.conf.d/{FSCK_HOOK}.conf": f"HOOKS+=({FSCK_HOOK})\n",
+}
+LINES = {
+    "grub": re.compile(r'^(GRUB_CMDLINE_LINUX_DEFAULT=["\'])(.*?)(["\'])[ \t]*$', re.M),
+    "limine-default": re.compile(r'^(KERNEL_CMDLINE\[default\]\+?=")(.*?)(")[ \t]*$', re.M),
+    "limine": re.compile(r"^([ \t]*(?:kernel_)?cmdline:[ \t]*)(.*?)()[ \t]*$", re.M),
+    "systemd-boot": re.compile(r"^(options[ \t]+)(.*?)()[ \t]*$", re.M),
+    "uki": re.compile(r"^()(.+?)()[ \t]*$", re.M),
+}
+
+
+def sudo(*cmd, **options):
+    return subprocess.run(([] if ROOT else ["sudo"]) + list(cmd), text=True, capture_output=True, **options)
+
+
+def exists(path):
+    return sudo("test", "-f", path).returncode == 0
+
+
+def read(path):
+    return sudo("cat", path).stdout
+
+
+def write(path, text):
+    sudo("tee", path, input=text, check=True)
+
+
+def targets():
+    """Every file holding kernel options, as (path, kind). Limine's own conf is generated when the hook is there."""
+    found = []
+    if exists(f"{ROOT}/etc/default/grub"):
+        found.append((f"{ROOT}/etc/default/grub", "grub"))
+    if exists(f"{ROOT}/etc/default/limine"):
+        found.append((f"{ROOT}/etc/default/limine", "limine-default"))
+    else:
+        for path in ("/boot/limine.conf", "/boot/limine/limine.conf", "/boot/EFI/limine/limine.conf", "/efi/limine.conf"):
+            if exists(ROOT + path):
+                found.append((ROOT + path, "limine"))
+    for esp in ("/boot", "/efi", "/boot/efi"):
+        listed = sudo("find", f"{ROOT}{esp}/loader/entries", "-maxdepth", "1", "-name", "*.conf").stdout
+        found += [(path, "systemd-boot") for path in listed.split()]
+    if exists(f"{ROOT}/etc/kernel/cmdline"):
+        found.append((f"{ROOT}/etc/kernel/cmdline", "uki"))
+    return found
+
+
+def apply_changes(kinds):
+    """Bootloaders that build their config from these files need telling, and the boot image holds the hook."""
+    if ROOT:
+        return
+    commands = {"grub": ("grub-mkconfig", "-o", "/boot/grub/grub.cfg"), "limine-default": ("limine-update",),
+                "uki": ("mkinitcpio", "-P"), "fsck": ("mkinitcpio", "-P")}
+    for command in {commands[kind] for kind in kinds & commands.keys()}:
+        result = sudo(*command)
+        if result.returncode != 0:
+            sys.exit(f"quiet-boot: {command[0]} failed:\n{result.stderr.strip()}")
+
+
+def checks_disk_in_boot_image():
+    """The udev and fsck hooks together, read from mkinitcpio's own bash config."""
+    script = 'source "$1"; [[ " ${HOOKS[*]} " = *" udev "* && " ${HOOKS[*]} " = *" fsck "* ]]'
+    return subprocess.run(["bash", "-c", script, "bash", f"{ROOT}/etc/mkinitcpio.conf"], capture_output=True).returncode == 0
+
+
+def add_fsck_hook():
+    if not checks_disk_in_boot_image():
+        return False
+    changed = False
+    for path, text in FSCK_FILES.items():
+        if not exists(path) or read(path) != text:
+            sudo("mkdir", "-p", os.path.dirname(path), check=True)
+            write(path, text)
+            changed = True
+    return changed
+
+
+def remove_fsck_hook():
+    present = [path for path in FSCK_FILES if exists(path)]
+    if present:
+        sudo("rm", "-f", *present, check=True)
+    return bool(present)
+
+
+def turn_on():
+    note = json.loads(read(NOTE) or "{}") if exists(NOTE) else {}
+    changed = {"fsck"} if add_fsck_hook() else set()
+    found = targets()
+    for path, kind in found:
+        text = read(path)
+        added = note.get(path, [])
+
+        def extend(line):
+            words = line[2].split()
+            missing = [option for option in OPTIONS if option not in words]
+            added.extend(option for option in missing if option not in added)
+            return line[1] + " ".join(words + missing) + line[3]
+
+        new = LINES[kind].sub(extend, text)
+        if new != text:
+            write(path, new)
+            note[path] = added
+            changed.add(kind)
+    if not found:
+        apply_changes(changed)
+        print("quiet-boot: no GRUB, Limine or systemd-boot config found, so boot messages stay")
+        return
+    write(NOTE, json.dumps(note, indent=2) + "\n")
+    apply_changes(changed)
+    print("boot messages are hidden from the next boot" if changed else "boot messages were hidden already")
+
+
+def turn_off():
+    changed = {"fsck"} if remove_fsck_hook() else set()
+    if not exists(NOTE):
+        apply_changes(changed)
+        print("boot messages show again from the next boot" if changed else "quiet-boot: nothing to undo")
+        return
+    kinds = dict(targets())
+    for path, added in json.loads(read(NOTE)).items():
+        if path not in kinds:
+            continue
+        text = read(path)
+
+        def shrink(line):
+            return line[1] + " ".join(word for word in line[2].split() if word not in added) + line[3]
+
+        new = LINES[kinds[path]].sub(shrink, text)
+        if new != text:
+            write(path, new)
+            changed.add(kinds[path])
+    sudo("rm", "-f", NOTE)
+    apply_changes(changed)
+    print("boot messages show again from the next boot")
+
+
+def main():
+    action = {"on": turn_on, "off": turn_off}.get(sys.argv[1] if len(sys.argv) == 2 else "")
+    if not action:
+        sys.exit(__doc__)
+    action()
+
+
+if __name__ == "__main__":
+    main()

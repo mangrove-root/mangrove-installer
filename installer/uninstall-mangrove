@@ -1,0 +1,170 @@
+#!/bin/bash
+# Take out what install-mangrove put on this system, so it can be installed again from scratch.
+# Run through the file make-installer builds: mangrove-install.run --uninstall [--yes]
+#
+# It refuses on a system the installer never ran on, so it can't remove a development copy.
+# NetworkManager and curl stay, or there'd be no way to fetch the installer again. Your config goes
+# to ~/.local/state/mangrove/removed instead of being deleted. Packages go only if the installer
+# noted them; an install from before it did that keeps them.
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+state=${XDG_STATE_HOME:-$HOME/.local/state}/mangrove
+# shellcheck source=distro.sh
+. "$here/distro.sh"
+distro_detect
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+stamp=$(date +%Y%m%d-%H%M%S)
+removed=$state/removed/$stamp
+# for an install from before the installer noted what it added
+old_icons=(BreezeX-RosePine-Linux Everforest-Dark Gruvbox-Plus-Dark Nord-Papirus Papirus Papirus-Dark rose-pine-moon-icons)
+old_kvantum=(catppuccin-mocha-mauve Gruvbox-Dark-Brown MateriaEverforestDark Nordic-Darker rose-pine-moon-iris)
+
+say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+warn() { printf '\033[33m%s\033[0m\n' "$*"; }
+die() { printf '\033[31mmangrove: %s\033[0m\n' "$*" >&2; exit 1; }
+
+remove_login_screen() {
+    say "Removing the login screen"
+    if [[ -e /etc/sddm.conf.d/mangrove.conf ]]; then
+        "$config/quickshell/mangrove/scripts/greeter-install" sddm-disable || warn "couldn't switch the login manager back"
+        sudo rm -rf /usr/share/sddm/themes/where_is_my_sddm_theme
+    elif systemctl cat greetd >/dev/null 2>&1; then
+        "$config/quickshell/mangrove/scripts/greeter-install" disable || warn "couldn't switch the login manager back"
+    fi
+    sudo rm -rf /etc/greetd/mangrove /var/lib/mangrove-greeter /var/cache/mangrove-greeter
+}
+
+remove_system_changes() {
+    say "Undoing system changes"
+    "$here/quiet-boot" off || warn "couldn't restore the boot options: see /etc/mangrove-quiet-boot"
+    sudo rm -f /usr/local/bin/mango /etc/modprobe.d/mangrove-nvidia.conf
+    if [[ -f /etc/environment ]]; then
+        sudo sed -i '/^WLR_RENDERER_ALLOW_SOFTWARE=1$/d; /^WLR_NO_HARDWARE_CURSORS=1$/d; /^LIBVA_DRIVER_NAME=nvidia$/d' /etc/environment
+    fi
+}
+
+restore_app_themes() {
+    # what apply-theme took over goes back; what it created with nothing there before goes away
+    local generated file original
+    generated=(gtk-3.0/gtk.css gtk-3.0/settings.ini gtk-4.0/gtk.css gtk-4.0/settings.ini qt6ct/qt6ct.conf
+        qt6ct/colors/mangrove.conf Kvantum/kvantum.kvconfig kdeglobals dolphinrc)
+    for file in "${generated[@]}"; do
+        rm -f "$config/$file"
+    done
+    while IFS= read -r -d '' original; do
+        mv -f "$original" "${original%.before-mangrove}"
+    done < <(find "$config" -maxdepth 3 -name '*.before-mangrove' -not -path "$config/quickshell/*" -print0)
+    for file in gtk-3.0 gtk-4.0 qt6ct/colors qt6ct; do
+        rmdir "$config/$file" 2>/dev/null || true
+    done
+    find "$config" -maxdepth 1 -name '*rc' -type f -exec sed -i '/^ColorScheme=Mangrove$/d' {} +
+    rm -f "$data/color-schemes/Mangrove.colors"
+    if command -v gsettings >/dev/null; then
+        for key in gtk-theme icon-theme cursor-theme cursor-size color-scheme font-name; do
+            gsettings reset org.gnome.desktop.interface "$key" 2>/dev/null || true
+        done
+    fi
+}
+
+remove_files() {
+    say "Removing Mangrove's files"
+    local item path latest
+    pkill -x qs 2>/dev/null || true
+    restore_app_themes
+    # your config, with your wallpapers and settings, is kept
+    for item in mango kitty fastfetch quickshell/mangrove; do
+        if [[ -e $config/$item ]]; then
+            mkdir -p "$removed/$(dirname "$item")"
+            mv "$config/$item" "$removed/$item"
+        fi
+    done
+    rmdir "$config/quickshell" 2>/dev/null || true
+
+    if [[ -f $state/added-paths ]]; then
+        while IFS= read -r path; do
+            [[ -n $path ]] && rm -rf "${HOME:?}/$path"
+        done <"$state/added-paths"
+    else
+        for item in "${old_icons[@]}"; do rm -rf "$data/icons/$item"; done
+        for item in "${old_kvantum[@]}"; do rm -rf "$config/Kvantum/$item"; done
+    fi
+    rmdir "$config/Kvantum" 2>/dev/null || true
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/mangrove" "${XDG_CACHE_HOME:-$HOME/.cache}/mangrove-session.log"
+
+    # what was there before the install comes back
+    latest=
+    if [[ -d $state/backups ]]; then
+        latest=$(find "$state/backups" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
+    fi
+    if [[ -n $latest ]]; then
+        for item in mango kitty fastfetch quickshell/mangrove; do
+            if [[ -e $latest/$item ]]; then
+                mkdir -p "$config/$(dirname "$item")"
+                mv "$latest/$item" "$config/$item"
+            fi
+        done
+        rm -rf "$latest"
+    fi
+}
+
+remove_packages() {
+    local packages=() package
+    if [[ ! -f $state/added-packages ]]; then
+        warn "No note of which packages the installer added, so they stay."
+        return
+    fi
+    say "Removing packages"
+    while IFS= read -r package; do
+        case $package in '' | networkmanager | NetworkManager | curl | python3 | polkit) continue ;; esac
+        pkg_has "$package" && packages+=("$package")
+    done < <(sort -u "$state/added-packages")
+    ((${#packages[@]})) || return 0
+    for package in bluetooth:bluez power-profiles-daemon:power-profiles-daemon; do
+        if [[ " ${packages[*]} " = *" ${package#*:} "* ]]; then
+            sudo systemctl disable "${package%:*}" 2>/dev/null || true
+        fi
+    done
+    # all at once, or one by one if another package still needs some of them
+    if ! pkg_remove "${packages[@]}"; then
+        for package in "${packages[@]}"; do
+            pkg_remove "$package" || warn "kept $package: something else needs it"
+        done
+    fi
+}
+
+main() {
+    local yes=no answer
+    while (($#)); do
+        case $1 in
+            --yes) yes=yes ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [[ $EUID -ne 0 ]] || die "run this as your normal user, not root"
+    [[ -f $state/install.log ]] || die "the installer never ran for this user, so there's nothing of its to remove"
+
+    echo "This removes Mangrove from this system: the login screen, boot options, launcher, themes"
+    echo "and config. Your config is moved to $removed."
+    [[ -z ${WAYLAND_DISPLAY:-} ]] || warn "You're in a graphical session. It will stop working: reboot right after this."
+    if [[ $yes != yes ]]; then
+        read -r -p "Continue? (y/n) [n] " answer </dev/tty
+        [[ $answer = [yY]* ]] || die "stopped, nothing was changed"
+    fi
+
+    sudo -v
+    remove_login_screen
+    remove_system_changes
+    remove_files
+    remove_packages
+    mkdir -p "$removed"
+    mv "$state/install.log" "$removed/" 2>/dev/null || true
+    rm -f "$state/added-packages" "$state/added-paths"
+    say "Mangrove is removed"
+    echo "Reboot, then run mangrove-install.run again to reinstall."
+}
+
+main "$@"
+exit

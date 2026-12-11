@@ -1,0 +1,15 @@
+/dist/
+/backups/
+/mango-src/
+/wallpaper-search-results.txt
+
+# throwaway step scripts, screenshots and logs: only the harness itself is kept
+/test/*
+!/test/run.sh
+!/test/chroot-install.sh
+!/test/chroot-quietboot.sh
+!/test/fake-mpris.py
+!/test/iso-test.py
+!/test/iso/
+/test/iso/*
+!/test/iso/check.sh

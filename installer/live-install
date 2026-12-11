@@ -1,0 +1,677 @@
+#!/bin/bash
+# Install Arch and Mangrove from the Arch live ISO: asks its questions, erases the disk you pick, and
+# leaves a finished system. mangrove-install.run starts this by itself on the live ISO.
+#
+# usage: mangrove-install.run [--answers FILE]
+#   --answers FILE  a bash file of answers. A screen with an answer isn't shown, so with all of them
+#                   it runs unattended. Names: keyboard locale timezone disk fs kernel nvidia hostname
+#                   username password confirm (confirm=erase is what lets it wipe the disk).
+set -uo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+TUI_TITLE="MANGROVE ARCH INSTALLER"
+# shellcheck source=tui.sh
+. "$here/tui.sh"
+hardware=$here/hardware-packages
+run=${MANGROVE_RUN:-}
+log=/tmp/mangrove-install.log
+target=/mnt
+uefi=0
+[[ -d /sys/firmware/efi ]] && uefi=1
+
+keyboard=us locale=en_US.UTF-8 timezone= disk= fs=btrfs kernel=linux nvidia= hostname=mangrove username= password= confirm=
+declare -A preset=()
+
+die() { tui_close; printf '\033[31mmangrove: %s\033[0m\n' "$*" >&2; exit 1; }
+
+load_answers() {
+    local name before=$1
+    [[ -r $before ]] || die "can't read $before"
+    # shellcheck source=/dev/null
+    . "$before"
+    for name in keyboard locale timezone disk fs kernel nvidia hostname username password confirm; do
+        grep -qE "^$name=" "$before" && preset[$name]=1
+    done
+    return 0
+}
+
+while (($#)); do
+    case $1 in
+        --answers) load_answers "${2:?--answers needs a file}"; shift ;;
+        -h | --help) sed -n '2,9p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) die "unknown option $1 (try --help)" ;;
+    esac
+    shift
+done
+
+# console keymap for an X keyboard layout
+keymap_for() {
+    case $1 in
+        se) echo sv-latin1 ;;
+        gb) echo uk ;;
+        de) echo de-latin1 ;;
+        fr) echo fr-latin1 ;;
+        no) echo no-latin1 ;;
+        dk) echo dk-latin1 ;;
+        pt) echo pt-latin1 ;;
+        pl) echo pl2 ;;
+        *) echo "$1" ;;
+    esac
+}
+
+screen_keyboard() {
+    [[ -z ${preset[keyboard]:-} ]] || { loadkeys "$(keymap_for "$keyboard")" 2>/dev/null; return 0; }
+    TUI_STEP="1 of 8"
+    tui_pick "Keyboard" "Applies right away, so you can test it on the next screens." "$keyboard" 1 \
+        $'us\tEnglish (US)\tus' $'gb\tEnglish (UK)\tgb' $'de\tGerman\tde' $'fr\tFrench\tfr' $'es\tSpanish\tes' \
+        $'se\tSwedish\tse' $'no\tNorwegian\tno' $'dk\tDanish\tdk' $'fi\tFinnish\tfi' $'it\tItalian\tit' \
+        $'pt\tPortuguese\tpt' $'pl\tPolish\tpl' $'nl\tDutch\tnl' $'ru\tRussian\tru' || return 2
+    keyboard=$REPLY_VALUE
+    loadkeys "$(keymap_for "$keyboard")" 2>/dev/null
+    return 0
+}
+
+online() {
+    curl -fsS --max-time 4 -o /dev/null https://archlinux.org/ 2>/dev/null
+}
+
+screen_network() {
+    online && return 0
+    local device ssid networks=() line
+    device=$(basename "$(compgen -G '/sys/class/net/wl*' | head -n 1)" 2>/dev/null)
+    TUI_STEP="2 of 8"
+    if [[ -z $device || $device = . ]]; then
+        TUI_BODY=("There's no connection and no wifi card was found.")
+        tui_note "Network" "Plug in a cable, then press Enter." "enter try again   esc back" || return 2
+        return 1
+    fi
+    tui_head "Network" "Looking for wifi networks..."
+    iwctl station "$device" scan 2>/dev/null
+    sleep 3
+    while IFS= read -r line; do
+        [[ -n $line ]] && networks+=("$line"$'\t'"$line"$'\t')
+    done < <(iwctl station "$device" get-networks 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -n +5 |
+        sed -E 's/^[ >]+//; s/ +(psk|open|8021x) +\*+ *$//; /^$/d')
+    if ((${#networks[@]} == 0)); then
+        TUI_BODY=("No wifi networks found on $device.")
+        tui_note "Network" "Move closer or plug in a cable, then press Enter." "enter try again   esc back" || return 2
+        return 1
+    fi
+    tui_pick "Network" "Pick your wifi. Installing needs a connection." "" 1 "${networks[@]}" || return 2
+    ssid=$REPLY_VALUE
+    tui_input "Password for $ssid" "Leave it empty for an open network." "" 1 || return 1
+    if [[ -n $REPLY_VALUE ]]; then
+        iwctl --passphrase "$REPLY_VALUE" station "$device" connect "$ssid" >/dev/null 2>&1
+    else
+        iwctl station "$device" connect "$ssid" >/dev/null 2>&1
+    fi
+    tui_head "Network" "Connecting to $ssid..."
+    local tries
+    for tries in 1 2 3 4 5 6 7 8; do
+        online && return 0
+        sleep 2
+    done
+    TUI_BODY=("Couldn't get online through $ssid. Check the password.")
+    tui_note "Network" "" "enter try again   esc back" || return 2
+    return 1
+}
+
+boot_disk() {
+    local source
+    source=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null) || return 0
+    [[ -n $source ]] && lsblk -no PKNAME "$source" 2>/dev/null | head -n 1
+    return 0
+}
+
+# what's wrong with erasing this disk, if anything
+check_disk() {
+    if [[ ! -b $1 || $(lsblk -dno TYPE "$1" 2>/dev/null) != disk ]]; then
+        echo "$1 isn't a whole disk."
+    elif [[ ${1#/dev/} = "$(boot_disk)" ]]; then
+        echo "$1 is the USB stick this runs from."
+    fi
+}
+
+screen_disk() {
+    if [[ -n ${preset[disk]:-} ]]; then
+        local problem
+        problem=$(check_disk "$disk")
+        [[ -z $problem ]] || die "disk=$disk in the answers: $problem"
+        return 0
+    fi
+    TUI_STEP="3 of 8"
+    local items=() name size model type skip has line
+    skip=$(boot_disk)
+    while IFS= read -r line; do
+        eval "$line"
+        name=$NAME size=$SIZE model=$MODEL type=$TYPE
+        [[ $type = disk && ${name#/dev/} != "$skip" && $name != /dev/zram* && $name != /dev/loop* ]] || continue
+        (($(lsblk -bdno SIZE "$name") >= 20000000000)) || continue
+        has=$(lsblk -nlo FSTYPE "$name" | sort -u | grep -v '^$' | paste -sd, -)
+        [[ -n $has ]] && has="has $has" || has=empty
+        items+=("$name"$'\t'"$name  $size"$'\t'"${model:-disk}, $has")
+    done < <(lsblk -dpnP -o NAME,SIZE,MODEL,TYPE)
+    if ((${#items[@]} == 0)); then
+        TUI_BODY=("No disk of 20 GB or more was found.")
+        tui_note "Disk" "" "esc back" || return 2
+        return 1
+    fi
+    tui_pick "Disk" "Everything on it gets erased. You'll confirm that at the end." "$disk" 0 "${items[@]}" || return 2
+    disk=$REPLY_VALUE
+    return 0
+}
+
+screen_fs() {
+    [[ -z ${preset[fs]:-} ]] || return 0
+    TUI_STEP="4 of 8"
+    tui_pick "File system" "USB sticks and other drives work either way, exFAT and NTFS too." "$fs" 0 \
+        $'btrfs\tbtrfs\tcompressed, ready for snapshots (recommended)' \
+        $'ext4\text4\tsimple and proven' || return 2
+    fs=$REPLY_VALUE
+    return 0
+}
+
+screen_kernel() {
+    [[ -z ${preset[kernel]:-} ]] || return 0
+    TUI_STEP="5 of 8"
+    tui_pick "Kernel" "" "$kernel" 0 \
+        $'linux\tlinux\tthe newest (recommended)' \
+        $'linux-lts\tlinux-lts\tlong-term support, changes less' \
+        $'linux-zen\tlinux-zen\ttuned for desktops' || return 2
+    kernel=$REPLY_VALUE
+    return 0
+}
+
+screen_nvidia() {
+    [[ -z ${preset[nvidia]:-} ]] || return 0
+    "$hardware" has-nvidia || { nvidia=none; return 0; }
+    TUI_STEP="5 of 8"
+    local best
+    best=$("$hardware" nvidia-default)
+    tui_pick "NVIDIA driver" "An NVIDIA GPU is here. This is picked to fit it." "${nvidia:-$best}" 0 \
+        $'open\tNVIDIA open\tRTX, GTX 16 and newer' \
+        $'legacy\tNVIDIA 580xx\tGTX 9 and 10, built from the AUR' \
+        $'none\tnouveau\tthe free driver, slower but no setup' || return 2
+    nvidia=$REPLY_VALUE
+    return 0
+}
+
+check_hostname() { [[ $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,62})$ ]] || echo "Letters, digits and dashes only."; }
+check_username() {
+    if [[ $1 = root ]]; then
+        echo "root is taken."
+    elif [[ ! $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        echo "Lowercase letters, digits, - and _ only, starting with a letter."
+    fi
+}
+check_password() { [[ -n $1 ]] || echo "It can't be empty."; }
+
+screen_user() {
+    TUI_STEP="6 of 8"
+    if [[ -z ${preset[username]:-} ]]; then
+        tui_input "Your username" "You'll use sudo for admin tasks: the root account stays locked." "$username" 0 check_username || return 2
+        username=$REPLY_VALUE
+    fi
+    if [[ -z ${preset[password]:-} ]]; then
+        local first
+        while :; do
+            tui_input "Password for $username" "" "" 1 check_password || return 1
+            first=$REPLY_VALUE
+            tui_input "Password again" "" "" 1 || return 1
+            [[ $REPLY_VALUE = "$first" ]] && break
+            TUI_BODY=("The two passwords were different.")
+            tui_note "Password for $username" "" "enter try again" || true
+        done
+        password=$first
+    fi
+    if [[ -z ${preset[hostname]:-} ]]; then
+        tui_input "Computer name" "What it's called on your network." "$hostname" 0 check_hostname || return 1
+        hostname=$REPLY_VALUE
+    fi
+    return 0
+}
+
+default_timezone() {
+    case $keyboard in
+        se) echo Europe/Stockholm ;;
+        gb) echo Europe/London ;;
+        de) echo Europe/Berlin ;;
+        fr) echo Europe/Paris ;;
+        no) echo Europe/Oslo ;;
+        dk) echo Europe/Copenhagen ;;
+        fi) echo Europe/Helsinki ;;
+        es) echo Europe/Madrid ;;
+        it) echo Europe/Rome ;;
+        pt) echo Europe/Lisbon ;;
+        pl) echo Europe/Warsaw ;;
+        nl) echo Europe/Amsterdam ;;
+        ru) echo Europe/Moscow ;;
+        *) echo UTC ;;
+    esac
+}
+
+screen_time() {
+    TUI_STEP="7 of 8"
+    if [[ -z ${preset[timezone]:-} ]]; then
+        local zones=() zone
+        while IFS= read -r zone; do
+            zones+=("$zone"$'\t'"$zone"$'\t')
+        done < <(timedatectl list-timezones 2>/dev/null)
+        tui_pick "Time zone" "Type a city to find it." "${timezone:-$(default_timezone)}" 1 "${zones[@]}" || return 2
+        timezone=$REPLY_VALUE
+    fi
+    if [[ -z ${preset[locale]:-} ]]; then
+        tui_pick "Language" "For the system's messages and formats." "$locale" 1 \
+            $'en_US.UTF-8\tEnglish (US)\ten_US' $'en_GB.UTF-8\tEnglish (UK)\ten_GB' $'sv_SE.UTF-8\tSwedish\tsv_SE' \
+            $'de_DE.UTF-8\tGerman\tde_DE' $'fr_FR.UTF-8\tFrench\tfr_FR' $'nb_NO.UTF-8\tNorwegian\tnb_NO' \
+            $'da_DK.UTF-8\tDanish\tda_DK' $'fi_FI.UTF-8\tFinnish\tfi_FI' $'es_ES.UTF-8\tSpanish\tes_ES' \
+            $'it_IT.UTF-8\tItalian\tit_IT' $'pt_PT.UTF-8\tPortuguese\tpt_PT' $'pl_PL.UTF-8\tPolish\tpl_PL' \
+            $'nl_NL.UTF-8\tDutch\tnl_NL' $'ru_RU.UTF-8\tRussian\tru_RU' || return 1
+        locale=$REPLY_VALUE
+    fi
+    return 0
+}
+
+boot_summary() {
+    if ((uefi)) && [[ $fs = btrfs ]]; then
+        echo "UEFI, Limine, snapshots you can boot into"
+    elif ((uefi)); then
+        echo "UEFI, systemd-boot"
+    elif [[ $fs = btrfs ]]; then
+        echo "BIOS, GRUB, snapshots"
+    else
+        echo "BIOS, GRUB"
+    fi
+}
+
+driver_names() {
+    local names=Mesa package
+    while IFS= read -r package; do
+        case $package in
+            vulkan-intel) names+=", Intel" ;;
+            vulkan-radeon) names+=", AMD" ;;
+            vulkan-nouveau) names+=", nouveau" ;;
+            nvidia-utils) names+=", NVIDIA open" ;;
+        esac
+    done < <("$hardware" core --nvidia "${nvidia:-none}" --kernel "$kernel")
+    [[ $("$hardware" aur --nvidia "${nvidia:-none}" --kernel "$kernel") = *nvidia* ]] && names+=", NVIDIA 580xx"
+    printf '%s, sound and firmware\n' "$names"
+}
+
+screen_review() {
+    [[ -z ${preset[confirm]:-} ]] || { [[ $confirm = erase ]] || die "confirm=erase is missing from the answers"; return 0; }
+    TUI_STEP="8 of 8"
+    local gpu
+    TUI_BODY=(
+        "Disk        $disk, $(lsblk -dno SIZE "$disk" | tr -d ' '), $fs"
+        "Boot        $(boot_summary)"
+        "Kernel      $kernel"
+        "Drivers     $(driver_names)"
+        "You         $username on $hostname"
+        "Keyboard    $keyboard"
+        "Time        $timezone, $locale"
+    )
+    if lsblk -nlo FSTYPE "$disk" | grep -qE '^(ntfs|BitLocker)$'; then
+        TUI_BODY+=("" "This disk looks like it has Windows on it. It will be gone.")
+    fi
+    tui_input "Ready to erase $disk" "Type erase to wipe it and install. This can't be undone." "" 0 check_erase || return 2
+    confirm=$REPLY_VALUE
+    return 0
+}
+check_erase() { [[ $1 = erase ]] || echo "Type the word erase, or press Esc to go back."; }
+
+part() { # disk number
+    if [[ $1 =~ [0-9]$ ]]; then
+        echo "$1p$2"
+    else
+        echo "$1$2"
+    fi
+}
+
+step_prepare() {
+    # the live system only has 256 MB for its own changes, by default
+    mount -o remount,size=75% /run/archiso/cowspace 2>/dev/null || true
+    timedatectl set-ntp true 2>/dev/null || true
+    # pacman's keys are set up in the background at boot
+    local tries
+    for tries in $(seq 1 60); do
+        systemctl is-active -q pacman-init.service && break
+        sleep 1
+    done
+    sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 16/; s/^#Color/Color/' /etc/pacman.conf
+    pacman -Sy --noconfirm --needed archlinux-keyring
+}
+
+servers() { awk '/^Server/ {n++} END {print n + 0}' "$1" 2>/dev/null || echo 0; }
+
+# The mirrors nearest by country, measured, and the whole world's if a country has too few.
+step_mirrors() {
+    local country='' list
+    list=$(mktemp)
+    [[ -r /usr/share/zoneinfo/zone.tab ]] && country=$(awk -v zone="$timezone" '$3 == zone {print $1; exit}' /usr/share/zoneinfo/zone.tab)
+    if [[ -n $country ]]; then
+        timeout 40 reflector --country "$country" --protocol https --age 24 --sort rate --number 8 \
+            --connection-timeout 3 --download-timeout 3 --threads 8 --save "$list" || true
+    fi
+    if (($(servers "$list") < 3)); then
+        timeout 60 reflector --protocol https --latest 25 --sort rate --number 10 \
+            --connection-timeout 3 --download-timeout 3 --threads 8 --save "$list" || true
+    fi
+    if (($(servers "$list") >= 1)); then
+        cp "$list" /etc/pacman.d/mirrorlist
+    else
+        echo "Mirror test gave nothing, so the ISO's list stays."
+    fi
+    grep '^Server' /etc/pacman.d/mirrorlist | head -n 3
+    rm -f "$list"
+}
+
+step_disk() {
+    set -e
+    swapoff -a || true
+    umount -R "$target" 2>/dev/null || true
+    # wipefs -f would go ahead anyway, and LVM or RAID the live system started keeps the old
+    # partitions in use, so the kernel would never see the new ones
+    if lsblk -nlo MOUNTPOINTS "$disk" | grep -q . || lsblk -nlo TYPE "$disk" | grep -qvxE 'disk|part'; then
+        lsblk -o NAME,TYPE,SIZE,MOUNTPOINTS "$disk"
+        echo "$disk is in use, so nothing was erased. Unmount it, or close what's open on it"
+        echo "(vgchange -an, mdadm --stop, cryptsetup close), then start the installer again."
+        return 1
+    fi
+    wipefs -af "$disk"
+    sgdisk --zap-all "$disk"
+    if ((uefi)); then
+        sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:0 -t2:8304 -c2:mangrove "$disk"
+    else
+        sgdisk -n1:0:+1M -t1:ef02 -c1:bios -n2:0:0 -t2:8304 -c2:mangrove "$disk"
+    fi
+    partprobe "$disk" 2>/dev/null || true
+    udevadm settle
+    local root esp
+    esp=$(part "$disk" 1)
+    root=$(part "$disk" 2)
+    if [[ $fs = btrfs ]]; then
+        mkfs.btrfs -f -L mangrove "$root"
+        mount -t btrfs "$root" "$target"
+        local volume
+        for volume in @ @home @log @pkg @snapshots; do
+            btrfs subvolume create "$target/$volume"
+        done
+        umount "$target"
+        local options=noatime,compress=zstd:1,space_cache=v2
+        mount -t btrfs -o "$options,subvol=@" "$root" "$target"
+        mkdir -p "$target/home" "$target/var/log" "$target/var/cache/pacman/pkg" "$target/.snapshots"
+        mount -t btrfs -o "$options,subvol=@home" "$root" "$target/home"
+        mount -t btrfs -o "$options,subvol=@log" "$root" "$target/var/log"
+        mount -t btrfs -o "$options,subvol=@pkg" "$root" "$target/var/cache/pacman/pkg"
+        mount -t btrfs -o "$options,subvol=@snapshots" "$root" "$target/.snapshots"
+    else
+        mkfs.ext4 -F -L mangrove "$root"
+        mount -t ext4 "$root" "$target"
+    fi
+    if ((uefi)); then
+        mkfs.fat -F 32 -n EFI "$esp"
+        mkdir -p "$target/boot"
+        # named: mount's own guess can land on another type, which then refuses these options
+        mount -t vfat -o fmask=0077,dmask=0077 "$esp" "$target/boot"
+    fi
+    # read while the packages install, so they have to be there first
+    mkdir -p "$target/etc"
+    printf 'KEYMAP=%s\nFONT=ter-v22b\n' "$(keymap_for "$keyboard")" >"$target/etc/vconsole.conf"
+}
+
+step_packages() {
+    set -e
+    local packages=(base "$kernel" sudo git vim man-db terminus-font zram-generator)
+    if ((uefi)); then
+        packages+=(efibootmgr)
+    else
+        packages+=(grub)
+    fi
+    # snapshots before and after every update, and on a timer; Limine lists them at boot (UEFI only)
+    if [[ $fs = btrfs ]]; then
+        packages+=(snapper snap-pac inotify-tools)
+        ((uefi)) && packages+=(limine)
+    fi
+    mapfile -t -O "${#packages[@]}" packages < <("$here/install" --print-packages)
+    mapfile -t -O "${#packages[@]}" packages < <("$hardware" core --nvidia "$nvidia" --kernel "$kernel")
+    mapfile -t -O "${#packages[@]}" packages < <("$hardware" extra --nvidia "$nvidia" --kernel "$kernel")
+    pacstrap -K "$target" "${packages[@]}"
+    genfstab -U "$target" >>"$target/etc/fstab"
+    # Pinning subvolid would keep / on the same subvolume when Limine boots a snapshot: the name is enough
+    sed -i -E 's/subvolid=[0-9]+,//; s/,subvolid=[0-9]+//' "$target/etc/fstab"
+    # the same fast downloads later on
+    sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/; s/^#Color/Color/' "$target/etc/pacman.conf"
+}
+
+# Named in the log, so a step that says nothing can still be followed. Never given a secret: the
+# password goes to chpasswd on its standard input.
+in_target() {
+    echo "> $*"
+    arch-chroot "$target" "$@"
+}
+
+step_system() {
+    set -e
+    in_target ln -sf "/usr/share/zoneinfo/$timezone" /etc/localtime
+    in_target hwclock --systohc || true
+    sed -i -E "s/^#(en_US.UTF-8 UTF-8)/\1/; s/^#(${locale%%.*}.UTF-8 UTF-8)/\1/" "$target/etc/locale.gen"
+    in_target locale-gen
+    printf 'LANG=%s\n' "$locale" >"$target/etc/locale.conf"
+    printf '%s\n' "$hostname" >"$target/etc/hostname"
+    printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s\n' "$hostname" >"$target/etc/hosts"
+    printf '[zram0]\nzram-size = min(ram, 8192)\ncompression-algorithm = zstd\n' >"$target/etc/systemd/zram-generator.conf"
+
+    in_target useradd -m -G wheel,audio,video,input,storage,network -s /bin/bash "$username"
+    printf '%s:%s\n' "$username" "$password" | in_target chpasswd
+    # No password only for the rest of this install. The normal rule goes in at the end: with both
+    # in place, sudo -v still asks for one.
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$username" >"$target/etc/sudoers.d/99-mangrove-install"
+    chmod 440 "$target/etc/sudoers.d/99-mangrove-install"
+
+    in_target systemctl enable systemd-timesyncd fstrim.timer
+    local unit
+    for unit in thermald fwupd-refresh.timer qemu-guest-agent vboxservice vmtoolsd; do
+        if in_target systemctl cat "$unit" >/dev/null 2>&1; then
+            in_target systemctl enable "$unit" || true
+        fi
+    done
+}
+
+step_boot() {
+    set -e
+    local root options
+    root=$(findmnt -no UUID "$target")
+    options="root=UUID=$root rw"
+    [[ $fs != btrfs ]] || options+=" rootflags=subvol=@"
+    if ((uefi)); then
+        in_target bootctl --esp-path=/boot install
+        mkdir -p "$target/boot/loader/entries"
+        printf 'default arch.conf\ntimeout 0\nconsole-mode keep\neditor no\n' >"$target/boot/loader/loader.conf"
+        printf 'title   Mangrove\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' "$kernel" "$kernel" "$options" >"$target/boot/loader/entries/arch.conf"
+        printf 'title   Mangrove (fallback)\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s-fallback.img\noptions %s\n' "$kernel" "$kernel" "$options" >"$target/boot/loader/entries/arch-fallback.conf"
+        in_target systemctl enable systemd-boot-update
+    else
+        in_target grub-install --target=i386-pc "$disk"
+        sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/; s/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=hidden/' "$target/etc/default/grub"
+        in_target grub-mkconfig -o /boot/grub/grub.cfg
+    fi
+}
+
+# Mangrove's own installer, as you, inside the new system.
+step_mangrove() {
+    set -e
+    local inside=/var/tmp/mangrove-install
+    mkdir -p "$target$inside"
+    sed '1,/^__ARCHIVE__$/d' "$run" | tar --zstd --no-same-owner -xf - -C "$target$inside"
+    in_target chown -R "$username:" "$inside"
+    # in its own session, so nothing in there can ask on the screen and wait forever
+    in_target setsid --wait runuser -u "$username" -- env "HOME=/home/$username" "USER=$username" "LOGNAME=$username" \
+        PATH=/usr/local/bin:/usr/bin TERM=dumb MANGROVE_FROM_LIVE=1 \
+        bash -c "cd $inside && ./install --yes --keyboard $keyboard --greeter --nvidia $nvidia"
+    rm -rf "$target$inside"
+}
+
+# snapper's own layout, on the @snapshots subvolume made with the disk, then the first snapshot.
+# Done last, so installing doesn't fill the list with snapshots from before there was a system.
+step_snapshots() {
+    set -e
+    [[ $fs = btrfs ]] || return 0
+    local root options=noatime,compress=zstd:1,space_cache=v2
+    root=$(findmnt -no SOURCE "$target" | sed 's/\[.*//')
+    # create-config makes its own .snapshots subvolume: it goes, and @snapshots takes its place
+    umount "$target/.snapshots"
+    rmdir "$target/.snapshots"
+    in_target snapper --no-dbus -c root create-config /
+    in_target btrfs subvolume delete /.snapshots
+    mkdir "$target/.snapshots"
+    mount -t btrfs -o "$options,subvol=@snapshots" "$root" "$target/.snapshots"
+    chmod 750 "$target/.snapshots"
+    in_target snapper --no-dbus -c root set-config TIMELINE_LIMIT_HOURLY=5 TIMELINE_LIMIT_DAILY=7 \
+        TIMELINE_LIMIT_WEEKLY=0 TIMELINE_LIMIT_MONTHLY=0 TIMELINE_LIMIT_YEARLY=0 NUMBER_LIMIT=10 ALLOW_GROUPS=wheel SYNC_ACL=yes
+    in_target systemctl enable snapper-timeline.timer snapper-cleanup.timer
+    in_target snapper --no-dbus -c root create --description "Fresh install"
+    ((uefi)) || return 0
+    # Limine with the snapshots in its menu: built on the first boot, see limine-snapshots
+    install -Dm755 "$here/limine-snapshots" "$target/usr/local/lib/mangrove/limine-snapshots"
+    mkdir -p "$target/var/lib/mangrove"
+    touch "$target/var/lib/mangrove/limine-pending"
+    cat >"$target/etc/systemd/system/mangrove-limine.service" <<EOF
+[Unit]
+Description=Mangrove: Limine with snapshots in its menu, set up once on the first boot
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/mangrove/limine-pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mangrove/limine-snapshots $username
+Nice=15
+StandardOutput=append:/var/log/mangrove-limine.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    in_target systemctl enable mangrove-limine.service
+}
+
+step_finish() {
+    printf '%%wheel ALL=(ALL:ALL) ALL\n' >"$target/etc/sudoers.d/10-wheel"
+    chmod 440 "$target/etc/sudoers.d/10-wheel"
+    rm -f "$target/etc/sudoers.d/99-mangrove-install"
+    cp "$log" "$target/var/log/mangrove-install.log"
+    sync
+}
+
+failed() { # what
+    local tail_lines=() line
+    while IFS= read -r line; do
+        tail_lines+=("$line")
+    done < <(grep -v '^[[:space:]]*$' "$log" | tail -n 8 | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')
+    # the half-made system keeps no password-free sudo, in case it gets booted as it is
+    if [[ -e $target/etc/sudoers.d/99-mangrove-install ]]; then
+        rm -f "$target/etc/sudoers.d/99-mangrove-install"
+        printf '%%wheel ALL=(ALL:ALL) ALL\n' >"$target/etc/sudoers.d/10-wheel"
+        chmod 440 "$target/etc/sudoers.d/10-wheel"
+    fi
+    TUI_BODY=("${tail_lines[@]}" "" "Log: $log. New system: $target.")
+    TUI_STEP=
+    tui_note "$1 failed" "The install stopped here. Press Enter for a shell to look around." "enter shell"
+    tui_close
+    exit 1
+}
+
+install_everything() {
+    TUI_STEP=
+    TUI_STARTED=$SECONDS
+    TUI_LOG=$log
+    TUI_TASKS=("Getting ready" "Finding the fastest mirrors" "Preparing $disk" "Installing packages" "Setting up the system" "Installing the bootloader" "Installing Mangrove and Helium")
+    local steps=(step_prepare step_mirrors step_disk step_packages step_system step_boot step_mangrove) i status
+    if [[ $fs = btrfs ]]; then
+        TUI_TASKS+=("Setting up snapshots")
+        steps+=(step_snapshots)
+    fi
+    TUI_TASKS+=("Finishing")
+    steps+=(step_finish)
+    : >"$log"
+    tui_tasks_draw "Installing" "This is the only slow part. You can leave it running."
+    for i in "${!steps[@]}"; do
+        printf '\n=== %s\n' "${TUI_TASKS[$i]}" >>"$log"
+        # not with ||: bash then ignores the steps' set -e, and a failed step looks like it worked
+        tui_task "$i" "${steps[$i]}"
+        status=$?
+        ((status == 0)) || failed "${TUI_TASKS[$i]}"
+    done
+}
+
+done_screen() {
+    local minutes=$(((SECONDS - TUI_STARTED) / 60)) took
+    if ((minutes == 1)); then took="Took 1 minute."; else took="Took $minutes minutes."; fi
+    TUI_BODY=(
+        "$took"
+        ""
+        "Log in as $username on the next start."
+        "Super+Alt+Space lists every keybind."
+    )
+    TUI_STEP=
+    tui_note "Mangrove is installed" "Take out the USB stick, then restart." "enter restart   esc stay here" || { tui_close; umount -R "$target" 2>/dev/null; exit 0; }
+    tui_close
+    umount -R "$target" 2>/dev/null
+    systemctl reboot
+}
+
+main() {
+    [[ $EUID -eq 0 ]] || die "run this as root on the live ISO"
+    [[ -d /run/archiso ]] || die "this only runs on the Arch live ISO"
+    [[ -r $run ]] || die "MANGROVE_RUN doesn't point at mangrove-install.run"
+    [[ $(uname -m) = x86_64 ]] || die "only x86_64 is supported"
+    trap 'tui_close' EXIT
+    # kernel messages would print over the screens
+    dmesg -n 1 2>/dev/null || true
+    tui_open
+
+    if [[ -z ${preset[keyboard]:-} ]]; then
+        local line
+        TUI_BODY=()
+        while IFS=$'\t' read -r name value; do
+            printf -v line '%-12s %s' "$name" "$value"
+            TUI_BODY+=("$line")
+        done < <("$hardware" summary)
+        TUI_BODY+=("" "This installs Arch Linux and Mangrove on a disk you pick, with drivers")
+        TUI_BODY+=("for everything above. A few questions first, and nothing changes until")
+        TUI_BODY+=("you confirm at the end.")
+        TUI_STEP=
+        tui_note "Welcome" "" "enter start   esc quit" || exit 0
+    fi
+
+    local screens=(screen_keyboard screen_network screen_disk screen_fs screen_kernel screen_nvidia screen_user screen_time screen_review) at=0 status
+    local going_back=0
+    while ((at < ${#screens[@]})); do
+        TUI_SHOWN=0
+        "${screens[$at]}"
+        status=$?
+        case $status in
+            0)
+                # a screen with nothing to ask is skipped in both directions
+                if ((going_back && !TUI_SHOWN && at > 0)); then
+                    ((at -= 1))
+                else
+                    going_back=0
+                    ((at += 1))
+                fi
+                ;;
+            1) ;; # the same screen again
+            2)
+                going_back=1
+                ((at == 0)) || ((at -= 1))
+                ;;
+        esac
+    done
+    [[ -n $nvidia ]] || nvidia=none
+    [[ -n $timezone ]] || timezone=UTC
+    install_everything
+    done_screen
+}
+
+main

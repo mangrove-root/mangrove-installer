@@ -1,0 +1,82 @@
+#!/bin/bash
+# Puts Limine in front, with your btrfs snapshots in its boot menu. live-install runs this once, as
+# root, on the first boot of a new system: Limine's snapshot tools are only in the AUR, and their
+# builds fail inside the installer's chroot. Until it has worked, systemd-boot keeps booting.
+#
+# usage: limine-snapshots USER     builds as USER, since makepkg refuses to run as root
+set -euo pipefail
+
+user=${1:?usage: limine-snapshots USER}
+pending=/var/lib/mangrove/limine-pending
+tools=(limine-mkinitcpio-hook limine-snapper-sync)
+# snap-pac would snapshot each of this script's own installs and removals: they'd only crowd the menu
+export SNAP_PAC_SKIP=y
+
+[[ $EUID -eq 0 ]] || { echo "limine-snapshots: run as root" >&2; exit 1; }
+[[ -d /sys/firmware/efi ]] || { rm -f "$pending"; exit 0; }
+
+# the network may still be coming up this early in the first boot
+for _ in $(seq 1 60); do
+    curl -fsS -m 5 -o /dev/null https://aur.archlinux.org/ && break
+    sleep 5
+done
+
+if ! pacman -Q "${tools[@]}" >/dev/null 2>&1; then
+    # what the builds need, removed again after
+    makedeps=(gradle gettext)
+    added=()
+    for package in "${makedeps[@]}"; do
+        pacman -Q "$package" >/dev/null 2>&1 || added+=("$package")
+    done
+    pacman -S --needed --noconfirm --asdeps git base-devel "${makedeps[@]}"
+    work=$(runuser -u "$user" -- mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    for tool in "${tools[@]}"; do
+        runuser -u "$user" -- git clone --quiet --depth 1 "https://aur.archlinux.org/$tool.git" "$work/$tool"
+        runuser -u "$user" -- bash -c "cd '$work/$tool' && makepkg --noconfirm"
+    done
+    pacman -U --noconfirm "$work"/*/*.pkg.tar.zst
+    ((${#added[@]} == 0)) || pacman -Rns --noconfirm "${added[@]}" || true
+fi
+
+# the same kernel options systemd-boot has, quiet ones included
+options=$(sed -n 's/^options *//p' /boot/loader/entries/arch.conf)
+[[ -n $options ]] || { echo "limine-snapshots: no kernel options in /boot/loader/entries/arch.conf" >&2; exit 1; }
+printf 'TARGET_OS_NAME="Mangrove"\nESP_PATH="/boot"\nKERNEL_CMDLINE[default]="%s"\nBOOT_ORDER="*, *fallback, Snapshots"\n' "$options" >/etc/default/limine
+# No menu unless a key is pressed in the second it waits: that's how to reach the snapshots. Entry 2
+# is the kernel: 1 is the folder it sits in, which can't boot, so Limine would wait there. The
+# colours are Rosé Pine Moon's, the default theme's.
+cat >/boot/limine.conf <<'EOF'
+timeout: 1
+quiet: yes
+default_entry: 2
+interface_branding: Mangrove
+interface_branding_colour: 5
+interface_help_hidden: yes
+term_background: 232136
+backdrop: 232136
+term_foreground: e0def4
+term_background_bright: 393552
+term_foreground_bright: e0def4
+term_palette: 393552;eb6f92;3e8fb0;f6c177;9ccfd8;c4a7e7;ea9a97;e0def4
+term_palette_bright: 6e6a86;eb6f92;3e8fb0;f6c177;9ccfd8;c4a7e7;ea9a97;e0def4
+EOF
+# a snapshot is read-only, so booting one needs a writable layer over it
+printf 'HOOKS+=(sd-btrfs-overlayfs)\n' >/etc/mkinitcpio.conf.d/10-limine-snapper-sync.conf
+
+limine-install
+limine-update
+limine-snapper-sync || true
+systemctl enable limine-snapper-sync.service
+# quiet-boot's note follows the options to their new home, so `quiet-boot off` still finds them
+if [[ -f /etc/mangrove-quiet-boot ]]; then
+    python3 - <<'EOF'
+import json
+note = json.load(open("/etc/mangrove-quiet-boot"))
+added = next(iter(note.values()), [])
+note["/etc/default/limine"] = added
+json.dump(note, open("/etc/mangrove-quiet-boot", "w"), indent=2)
+EOF
+fi
+rm -f "$pending"
+echo "Limine is set up: snapshots are in its menu from the next boot (press any key while it waits)."

@@ -1,0 +1,151 @@
+#!/bin/bash
+# Works out which drivers and firmware this machine needs, from what's plugged into it.
+#
+# usage: hardware-packages core|extra|aur [--nvidia open|legacy|none] [--kernel NAME]
+#        hardware-packages nvidia-default   which NVIDIA driver fits: open, legacy or none
+#        hardware-packages summary          one line per thing found, for showing to you
+#
+# core can go in one pacman transaction. extra is nice to have and may clash with what a system
+# already has, so it's installed one by one. aur is what only the AUR has.
+set -uo pipefail
+
+action=${1:-}
+shift || true
+nvidia=
+kernel=
+while (($#)); do
+    case $1 in
+        --nvidia) nvidia=${2:-}; shift ;;
+        --kernel) kernel=${2:-}; shift ;;
+    esac
+    shift
+done
+
+intel=0 amd=0 has_nvidia=0 nvidia_id=0 gpu_count=0
+for device in /sys/bus/pci/devices/*; do
+    [[ -r $device/class ]] || continue
+    [[ $(<"$device/class") = 0x03* ]] || continue
+    ((gpu_count += 1))
+    case $(<"$device/vendor") in
+        0x8086) intel=1 ;;
+        0x1002) amd=1 ;;
+        0x10de)
+            has_nvidia=1
+            id=$(($(<"$device/device")))
+            ((id > nvidia_id)) && nvidia_id=$id
+            ;;
+    esac
+done
+
+cpu=$(awk -F': ' '/^vendor_id/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+laptop=0
+compgen -G '/sys/class/power_supply/BAT*' >/dev/null && laptop=1
+virtual=$(systemd-detect-virt --vm 2>/dev/null) || virtual=none
+bluetooth=0
+compgen -G '/sys/class/bluetooth/*' >/dev/null && bluetooth=1
+
+# The open modules need a Turing GPU or newer, which starts at device 0x1e00. Maxwell and Pascal
+# only have the 580xx driver left, in the AUR. Anything older stays on nouveau.
+nvidia_default() {
+    if ((!has_nvidia)); then
+        echo none
+    elif ((nvidia_id >= 0x1e00)); then
+        echo open
+    elif ((nvidia_id >= 0x1340)); then
+        echo legacy
+    else
+        echo none
+    fi
+}
+
+# what's installed already counts: a system with its own NVIDIA driver keeps it
+has_nvidia_driver() {
+    pacman -Qq 2>/dev/null | grep -qE '^(nvidia|linux.*-nvidia)'
+}
+
+[[ -n $nvidia ]] || nvidia=$(nvidia_default)
+
+if [[ -z $kernel ]]; then
+    kernel=$(pacman -Qq 2>/dev/null | grep -E '^linux(-[a-z0-9]+)*$' | grep -vE -- '-(api|headers|firmware|docs)' | head -n 1)
+    kernel=${kernel:-linux}
+fi
+
+core() {
+    # firmware, sound and the disks you might plug in
+    echo linux-firmware sof-firmware alsa-firmware alsa-ucm-conf alsa-utils pipewire-alsa rtkit
+    echo btrfs-progs exfatprogs ntfs-3g dosfstools e2fsprogs udisks2 gvfs pciutils usbutils
+    echo mesa vulkan-icd-loader libva-utils
+    case $cpu in
+        GenuineIntel) echo intel-ucode ;;
+        AuthenticAMD) echo amd-ucode ;;
+    esac
+    ((intel)) && echo vulkan-intel intel-media-driver
+    ((amd)) && echo vulkan-radeon
+    if ((has_nvidia)); then
+        case $nvidia in
+            open)
+                has_nvidia_driver || {
+                    if [[ $kernel = linux ]]; then
+                        echo nvidia-open
+                    else
+                        echo nvidia-open-dkms "$kernel-headers"
+                    fi
+                    echo nvidia-utils libva-nvidia-driver egl-wayland
+                    ((intel || amd)) && echo nvidia-prime
+                }
+                ;;
+            legacy) has_nvidia_driver || echo "$kernel-headers" dkms egl-wayland ;;
+            *) echo vulkan-nouveau ;;
+        esac
+    fi
+}
+
+extra() {
+    echo pipewire-jack
+    ((intel)) && echo libva-intel-driver
+    case $virtual in
+        none)
+            echo fwupd
+            [[ $cpu = GenuineIntel ]] && echo thermald
+            ((laptop)) && echo iio-sensor-proxy
+            ;;
+        kvm | qemu) echo qemu-guest-agent spice-vdagent ;;
+        oracle) echo virtualbox-guest-utils ;;
+        vmware) echo open-vm-tools ;;
+    esac
+}
+
+aur() {
+    if ((has_nvidia)) && [[ $nvidia = legacy ]] && ! has_nvidia_driver; then
+        echo nvidia-580xx-dkms nvidia-580xx-utils
+    fi
+}
+
+summary() {
+    local name
+    name=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null | sed -E 's/\((R|TM)\)//g; s/ +/ /g')
+    printf 'CPU\t%s\n' "${name:-unknown}"
+    if command -v lspci >/dev/null; then
+        lspci -mm 2>/dev/null | awk -F'" "' '/VGA|3D|Display/ {sub(/" .*/, "", $3); gsub(/"/, "", $3); gsub(/ *\[.*\]/, "", $3); print "GPU\t" $2 " " $3}' | sed -E 's/ Corporation//; s/Advanced Micro Devices, Inc\./AMD/'
+    else
+        ((intel)) && printf 'GPU\tIntel\n'
+        ((amd)) && printf 'GPU\tAMD\n'
+        ((has_nvidia)) && printf 'GPU\tNVIDIA\n'
+    fi
+    printf 'Memory\t%s GB\n' "$(awk '/^MemTotal/ {printf "%d", $2 / 1000000 + 0.5}' /proc/meminfo)"
+    printf 'Firmware\t%s\n' "$([[ -d /sys/firmware/efi ]] && echo UEFI || echo BIOS)"
+    ((laptop)) && printf 'Type\tlaptop, with battery and brightness control\n'
+    ((bluetooth)) && printf 'Bluetooth\tyes\n'
+    [[ $virtual = none ]] || printf 'Type\tvirtual machine (%s)\n' "$virtual"
+    return 0
+}
+
+case $action in
+    core) core | tr ' ' '\n' | sort -u ;;
+    extra) extra | tr ' ' '\n' | sort -u ;;
+    aur) aur | tr ' ' '\n' | sort -u ;;
+    nvidia-default) nvidia_default ;;
+    has-nvidia) ((has_nvidia)) ;;
+    summary) summary ;;
+    *) sed -n '2,8p' "$0" | sed 's/^# \?//'; exit 1 ;;
+esac
