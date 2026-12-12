@@ -39,7 +39,7 @@ remove_login_screen() {
 remove_system_changes() {
     say "Undoing system changes"
     "$here/quiet-boot" off || warn "couldn't restore the boot options: see /etc/mangrove-quiet-boot"
-    sudo rm -f /usr/local/bin/mango /etc/modprobe.d/mangrove-nvidia.conf
+    sudo rm -f /usr/local/bin/mango /usr/local/bin/mangrove-update /etc/modprobe.d/mangrove-nvidia.conf
     if [[ -f /etc/environment ]]; then
         sudo sed -i '/^WLR_RENDERER_ALLOW_SOFTWARE=1$/d; /^WLR_NO_HARDWARE_CURSORS=1$/d; /^LIBVA_DRIVER_NAME=nvidia$/d' /etc/environment
     fi

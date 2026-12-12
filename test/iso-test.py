@@ -7,6 +7,8 @@ test/iso/shots. Nothing here touches this machine's disks.
   ./iso-test.py boot [uefi|bios]    only boots the finished disk again, logs in and checks it
   ./iso-test.py again [uefi|bios]   on the finished disk: runs the installer's screens as a user would
   FS=ext4 ./iso-test.py bios        picks ext4 instead of btrfs
+  ./iso-test.py shots [uefi|bios]   on the finished disk, at 1920x1080: the website's screenshots
+                                    (iso/shots.sh runs in the desktop; they land in iso/site-shots)
 """
 import http.server, json, os, shutil, socket, subprocess, sys, threading, time
 from pathlib import Path
@@ -22,18 +24,24 @@ USER, PASSWORD = "tester", "test123"
 args = sys.argv[1:]
 only_boot = bool(args) and args[0] == "boot"
 again = bool(args) and args[0] == "again"
-if only_boot or again:
+site_shots = bool(args) and args[0] == "shots"
+update_mode = bool(args) and args[0] == "update"
+if only_boot or again or site_shots or update_mode:
     args = args[1:]
 firmware = args[0] if args else "uefi"
 LOG = W / "install.log"
 
-QCODES = {" ": "spc", "-": "minus", ".": "dot", "/": "slash", "_": "shift-minus", "\n": "ret", ":": "shift-semicolon", "|": "shift-backslash"}
+QCODES = {" ": "spc", "-": "minus", ".": "dot", "/": "slash", "_": "shift-minus", "\n": "ret", ":": "shift-semicolon", "|": "shift-backslash",
+          ";": "semicolon", "&": "shift-7", ">": "shift-dot", "<": "shift-comma", "$": "shift-4", "=": "equal", "'": "apostrophe", '"': "shift-apostrophe"}
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         if self.path == "/auto.sh":
             body = AUTO.encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path in ("/shots.sh", "/upd-report.sh", "/fake-mpris.py"):
+            body = (HERE / "fake-mpris.py" if self.path == "/fake-mpris.py" else W / self.path.lstrip("/")).read_bytes()
             self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         elif self.path == "/check.sh":
             body = (W / "check.sh").read_bytes()
@@ -44,7 +52,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         else:
             self.send_error(404)
     def do_PUT(self):
-        target = W / "check.txt" if self.path == "/check" else LOG
+        if self.path.startswith("/shot/"):
+            target = W / "site-shots" / Path(self.path).name
+            target.parent.mkdir(exist_ok=True)
+        else:
+            target = W / "check.txt" if self.path == "/check" else LOG
         target.write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
         self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
 
@@ -60,7 +72,7 @@ class VM:
         self.sock = str(W / "qmp.sock")
         if os.path.exists(self.sock): os.unlink(self.sock)
         cmd = ["qemu-system-x86_64", "-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
-               "-drive", f"file={W}/disk.qcow2,format=qcow2,if=virtio", "-vga", "virtio", "-display", "none",
+               "-drive", f"file={W}/disk.qcow2,format=qcow2,if=virtio", *(["-vga", "none", "-device", "virtio-vga,xres=1920,yres=1080"] if site_shots else ["-vga", "virtio"]), "-display", "none",
                "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0", "-usb", "-device", "usb-tablet", "-no-reboot",
                "-qmp", f"unix:{self.sock},server=on,wait=off"]
         if firmware == "uefi":
@@ -223,11 +235,50 @@ def run_again():
     vm.cmd("quit")
     vm.p.wait(30)
 
+def run_update():
+    """The new file's --update on a system an older one installed; what it did comes back as update.txt."""
+    out = W / "site-shots"
+    out.mkdir(exist_ok=True)
+    (out / "update.txt").unlink(missing_ok=True)
+    vm = VM([])
+    time.sleep(40)
+    vm.type(PASSWORD + "\n", wait=45)
+    vm.key("meta_l-ret", wait=6)
+    vm.type(f"curl -s -o m.run 10.0.2.2:{PORT}/m.run && bash m.run --update\n", wait=15)
+    vm.type(PASSWORD + "\n", wait=420); vm.shot("70-update-end")
+    vm.type(f"curl -s 10.0.2.2:{PORT}/upd-report.sh | bash\n", wait=10); vm.shot("71-update-report")
+    vm.cmd("quit")
+    vm.p.wait(30)
+
+def take_site_shots():
+    """Logs in at 1920x1080 and lets iso/shots.sh, inside the desktop, send each scene back."""
+    out = W / "site-shots"
+    shutil.rmtree(out, ignore_errors=True); out.mkdir()
+    vm = VM([])
+    time.sleep(40)
+    vm.shot("60-login")
+    vm.type(PASSWORD + "\n", wait=45)
+    vm.shot("61-first-login")
+    vm.key("meta_l-ret", wait=6)
+    vm.type(f"curl -s -o /tmp/s.sh 10.0.2.2:{PORT}/shots.sh && setsid -f bash /tmp/s.sh; exit\n", wait=5)
+    start = time.time()
+    while time.time() - start < 600 and not (out / "done.log").exists():
+        time.sleep(5)
+    print("site shots:", sorted(p.name for p in out.iterdir()), flush=True)
+    vm.cmd("quit")
+    vm.p.wait(30)
+
 if __name__ == "__main__":
     server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if again:
         run_again()
+        sys.exit(0)
+    if update_mode:
+        run_update()
+        sys.exit(0)
+    if site_shots:
+        take_site_shots()
         sys.exit(0)
     if not only_boot:
         install()

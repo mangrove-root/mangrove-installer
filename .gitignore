@@ -13,3 +13,5 @@
 !/test/iso/
 /test/iso/*
 !/test/iso/check.sh
+!/test/iso/shots.sh
+!/test/iso/upd-report.sh

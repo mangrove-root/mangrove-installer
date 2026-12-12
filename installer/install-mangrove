@@ -8,6 +8,7 @@
 # usage: mangrove-install.run [--yes] [--keyboard LAYOUT] [--greeter [mangrove|sddm]|--no-greeter]
 #                             [--live-wallpapers|--no-live-wallpapers]
 #                             [--curated-wallpapers|--no-curated-wallpapers] [--nvidia DRIVER]
+#        mangrove-install.run --update
 #        mangrove-install.run --uninstall [--yes]
 #   --yes              take the default answers and don't ask
 #   --keyboard LAYOUT  keyboard layout, such as se or us
@@ -21,6 +22,9 @@
 #                      Mangrove ships only Neutral's, Black and White's and Rose Pine's
 #   --no-curated-wallpapers  don't: the other themes fetch theirs when they're first picked
 #   --nvidia DRIVER    open, legacy or none; the default is what fits the GPU
+#   --update           bring an installed Mangrove up to this version: new packages and the
+#                      shell's files, keeping your settings, wallpapers and mango, kitty and
+#                      fastfetch config (mangrove-update fetches the newest and runs this)
 #   --uninstall        take Mangrove back out, so it can be installed again
 set -euo pipefail
 
@@ -40,6 +44,7 @@ distro_packages
 aur_wanted=(helium-browser-bin)
 
 yes=no
+update=no
 keyboard=
 greeter=
 live=
@@ -58,6 +63,7 @@ fi
 while (($#)); do
     case $1 in
         --yes) yes=yes ;;
+        --update) update=yes; yes=yes ;;
         --keyboard) keyboard=${2:?--keyboard needs a layout}; shift ;;
         --greeter)
             greeter=mangrove
@@ -70,7 +76,7 @@ while (($#)); do
         --no-curated-wallpapers) curated=no ;;
         --nvidia) nvidia=${2:?--nvidia needs open, legacy or none}; shift ;;
         --print-packages) printf '%s\n' "${needed[@]}" "${wanted[@]}"; exit 0 ;;
-        -h | --help) sed -n '2,23p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        -h | --help) sed -n '2,27p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) die "unknown option $1 (try --help)" ;;
     esac
     shift
@@ -369,6 +375,7 @@ copy_files() {
     mkdir -p "$config" "$HOME/.local/share"
     cp -a "$here/home/.config/." "$config/"
     cp -a "$here/home/.local/share/." "$HOME/.local/share/"
+    note_shipped
 
     # the layout is a setting: apply-theme writes it for mango, greeter-install for the login screen
     python3 - "$shell/data/settings.json" "$keyboard" <<'EOF'
@@ -381,6 +388,94 @@ except (OSError, ValueError):
 settings.setdefault("mango", {})["keyboardLayout"] = layout
 json.dump(settings, open(path, "w"), indent=2)
 EOF
+}
+
+# the shell's files as this version ships them, so the next update can take out what's gone
+note_shipped() {
+    (cd "$here/home/.config/quickshell/mangrove" && find . -type f ! -path './data/*') | sort >"$state/shipped-files"
+}
+
+update_files() {
+    say "Updating Mangrove's files"
+    local new=$here/home/.config/quickshell/mangrove backups file
+    backups=$state/backups/$(date +%Y%m%d-%H%M%S)-update
+    # the shell as it was, without the wallpapers and builds (those aren't touched)
+    mkdir -p "$backups/quickshell"
+    tar -C "$config/quickshell" --exclude=mangrove/data/wallpapers --exclude=mangrove/mango/src \
+        --exclude=mangrove/mango/out -cf - mangrove | tar -xf - -C "$backups/quickshell"
+    echo "The shell as it was is kept in $backups"
+    # files an older version shipped and this one doesn't go, or a renamed QML file would still load
+    if [[ -f $state/shipped-files ]]; then
+        (cd "$new" && find . -type f ! -path './data/*') | sort >"$state/shipped-files.new"
+        comm -23 "$state/shipped-files" "$state/shipped-files.new" | while IFS= read -r file; do
+            rm -f "$shell/$file"
+        done
+        rm -f "$state/shipped-files.new"
+    fi
+    # code, scripts, patches and defaults are replaced; data/ only gains what's new, so your
+    # settings, widgets, wallpapers and Canopy installs stay as they are
+    find "$new" -mindepth 1 -maxdepth 1 ! -name data -exec cp -a {} "$shell/" \;
+    cp -a --update=none "$new/data/." "$shell/data/"
+    # the themes and the credits are Mangrove's own, so they follow the new version
+    cp -a "$new/data/themes/." "$shell/data/themes/"
+    cp -a "$new/data/wallpapers/SOURCES.md" "$shell/data/wallpapers/SOURCES.md"
+    # icon and Kvantum themes that are new in this version
+    for file in "$here"/home/.local/share/icons/* "$here"/home/.config/Kvantum/*; do
+        [[ -e $file ]] || continue
+        file=${file#"$here/home/"}
+        if [[ ! -e $HOME/$file ]]; then
+            echo "$file" >>"$state/added-paths"
+            mkdir -p "$(dirname "$HOME/$file")"
+            cp -a "$here/home/$file" "$HOME/$file"
+        fi
+    done
+    note_shipped
+}
+
+update_finish() {
+    say "Mangrove is updated to $(cat "$shell/VERSION")"
+    if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v mmsg >/dev/null && pgrep -x qs >/dev/null; then
+        # the shell starts again with the new files; your windows stay open
+        pkill -x qs || true
+        sleep 0.5
+        mmsg dispatch "spawn,qs -c mangrove" >/dev/null 2>&1 || true
+        echo "The shell has restarted. Log out and back in to load mango's new patches."
+    else
+        echo "Log in again to use it."
+    fi
+    echo "What changed: $shell/CHANGELOG.md. The log is in $state/install.log."
+}
+
+update_main() {
+    check_system
+    # only where this installer put Mangrove, so a development copy is never written over
+    [[ -f $state/install.log && -f $shell/VERSION ]] || die "Mangrove wasn't installed here by this installer: run it without --update"
+    say "Updating Mangrove $(cat "$shell/VERSION") to $(cat "$here/home/.config/quickshell/mangrove/VERSION")"
+    # drivers stay as they are; moving wallpapers keep their packages if you chose them
+    nvidia=none
+    live=no
+    pkg_has "${live_packages[0]}" && live=yes
+    exec > >(tee -a "$state/install.log") 2>&1
+    keep_sudo_alive
+    distro_repos
+    install_packages
+    update_files
+    chmod +x "$shell"/scripts/*
+    "$shell/scripts/mango_keys.py"
+    "$shell/scripts/mango-patch" install
+    link_commands
+    "$shell/scripts/mango-patch" build || warn "The patches didn't build, so mango runs without them. See $shell/mango/build.log."
+    set_up_theme
+    # the login screen's own copy, when it's Mangrove's
+    if grep -qs mangrove /etc/greetd/config.toml; then
+        "$shell/scripts/greeter-install" sync || warn "The login screen keeps its old files until: $shell/scripts/greeter-install sync"
+    fi
+    update_finish
+}
+
+# commands to type in a terminal
+link_commands() {
+    sudo ln -sf "$shell/scripts/mangrove-update" /usr/local/bin/mangrove-update
 }
 
 set_up_network() {
@@ -427,6 +522,7 @@ set_up_mango() {
     chmod +x "$shell"/scripts/*
     "$shell/scripts/mango_keys.py"
     "$shell/scripts/mango-patch" install
+    link_commands
     if ! "$shell/scripts/mango-patch" build; then
         warn "The patches didn't build, so mango runs without them: no grab and snap animations, no vertical tags."
         warn "See $shell/mango/build.log. Everything else still works."
@@ -497,6 +593,7 @@ finish() {
 }
 
 main() {
+    [[ $update = no ]] || { update_main; return; }
     check_system
     plan
     mkdir -p "$state"
